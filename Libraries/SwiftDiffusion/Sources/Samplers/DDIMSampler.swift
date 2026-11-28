@@ -724,6 +724,10 @@ extension DDIMSampler: Sampler {
             x = refinedX
             et = refinedOutput
           case .cancelled:
+            // Callers learn of a cancel from `feedback` returning false (MediaGenerationKit's
+            // `wasCancelled`), which without refinement happens when the next step reports. Report
+            // that next step once, as the loop would have, so a cancel isn't read as a failure.
+            _ = feedback(i + 1 - startStep.integral, nil)
             return .failure(SamplerError.cancelled(unets))
           case .notANumber:
             return .failure(SamplerError.isNaN)
