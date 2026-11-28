@@ -195,6 +195,7 @@ internal enum MediaGenerationExecutionUtilities {
     negativePrompt: String = "",
     configuration: GenerationConfiguration,
     scheduler: Denoiser.Scheduler = .samplerDefault,
+    selfRefine: SelfRefine.Configuration? = nil,
     image: Data? = nil,
     mask: Data? = nil,
     hints: [MediaGenerationExecutionHint] = [],
@@ -203,10 +204,13 @@ internal enum MediaGenerationExecutionUtilities {
     completion: @escaping (Result<[Tensor<FloatType>], MediaGenerationKitError>) -> Void
   ) {
     queue.async {
-      // The scheduler rides on a copy of the local generator for this call only.
+      // The scheduler and Self-Refine ride on a copy of the local generator for this call only.
       var generator = generator
-      if scheduler != .samplerDefault, var localGenerator = generator as? LocalImageGenerator {
+      if scheduler != .samplerDefault || selfRefine != nil,
+        var localGenerator = generator as? LocalImageGenerator
+      {
         localGenerator.scheduler = scheduler
+        localGenerator.selfRefine = selfRefine
         generator = localGenerator
       }
       let targetWidth = Int(configuration.startWidth) * 64
@@ -350,6 +354,7 @@ extension MediaGenerationEnvironment.Storage {
     negativePrompt: String = "",
     configuration: GenerationConfiguration,
     scheduler: Denoiser.Scheduler = .samplerDefault,
+    selfRefine: SelfRefine.Configuration? = nil,
     image: Data? = nil,
     mask: Data? = nil,
     hints: [MediaGenerationExecutionHint] = [],
@@ -369,6 +374,7 @@ extension MediaGenerationEnvironment.Storage {
       negativePrompt: negativePrompt,
       configuration: configuration,
       scheduler: scheduler,
+      selfRefine: selfRefine,
       image: image,
       mask: mask,
       hints: hints,

@@ -119,6 +119,29 @@ public enum SelfRefine {
     }
   }
 
+  /// Raised by a sampler's cancellation handler, so `run` can stop between sub-steps. A sampler
+  /// can't re-report a step through `feedback` to learn about a cancel: Atelier reads a repeated
+  /// last step as the end of sampling. Lock-protected because the handler runs on the caller's
+  /// thread while the sampler runs on its own queue.
+  public final class CancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var raised = false
+
+    public init() {}
+
+    public func raise() {
+      lock.lock()
+      raised = true
+      lock.unlock()
+    }
+
+    public var isRaised: Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return raised
+    }
+  }
+
   /// What `run` needs from a latent. The loop is written once against it: the engine conforms
   /// `DynamicGraph.Tensor`, tests a CPU array.
   public protocol Latent {

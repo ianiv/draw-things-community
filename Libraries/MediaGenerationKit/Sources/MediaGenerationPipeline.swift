@@ -201,6 +201,25 @@ public struct MediaGenerationPipeline: Sendable {
     /// sampler's own schedule). Local generation only: it is not part of `GenerationConfiguration`
     /// or `JSGenerationConfiguration`, so remote and cloud backends never see it.
     public var scheduler: Denoiser.Scheduler = .samplerDefault
+    /// Self-Refine (`SelfRefine`): at steps `selfRefineStart`…`selfRefineEnd` (0-based, inclusive)
+    /// the sampler re-noises its prediction and evaluates again `selfRefineSubsteps` times,
+    /// freezing positions whose prediction changes less than `selfRefineThreshold`;
+    /// `selfRefinePerturb` is how much fresh noise replaces the current noise. Local generation
+    /// only, like `scheduler`.
+    public var selfRefine = false
+    public var selfRefineStart = 2
+    public var selfRefineEnd = 4
+    public var selfRefineSubsteps = 3
+    public var selfRefineThreshold: Float = 0.03
+    public var selfRefinePerturb: Float = 1
+
+    /// The engine's Self-Refine settings, nil when off or when the values refine nothing.
+    public var selfRefineConfiguration: SelfRefine.Configuration? {
+      guard selfRefine else { return nil }
+      return SelfRefine.Configuration(
+        start: selfRefineStart, end: selfRefineEnd, substeps: selfRefineSubsteps,
+        threshold: Double(selfRefineThreshold), perturb: Double(selfRefinePerturb))
+    }
 
     fileprivate init(configuration: GenerationConfiguration, model: String) {
       let options = JSGenerationConfiguration(configuration: configuration)
@@ -762,6 +781,7 @@ public struct MediaGenerationPipeline: Sendable {
                   negativePrompt: negativePrompt,
                   configuration: runtimeConfiguration,
                   scheduler: configuration.scheduler,
+                  selfRefine: configuration.selfRefineConfiguration,
                   image: executionInputs.image,
                   mask: executionInputs.mask,
                   hints: executionInputs.hints,

@@ -37,6 +37,10 @@ public struct LocalImageGenerator: ImageGenerator {
   /// copy of the generator for one `generate` call, as MediaGenerationKit does from
   /// `MediaGenerationPipeline.Configuration.scheduler`.
   public var scheduler: Denoiser.Scheduler = .samplerDefault
+  /// Self-Refine for the first pass's sampler (`SelfRefine`; nil is off). Set on a copy for one
+  /// `generate` call like `scheduler`; `sampler(from:)` drops it where it doesn't apply, and Hires
+  /// Fix's second pass never gets it.
+  public var selfRefine: SelfRefine.Configuration? = nil
   private let tokenizerV1Factory: () -> TextualInversionAttentionCLIPTokenizer
   private let tokenizerV2Factory: () -> TextualInversionAttentionCLIPTokenizer
   private let tokenizerXLFactory: () -> TextualInversionAttentionCLIPTokenizer
@@ -131,8 +135,36 @@ extension LocalImageGenerator {
     tiledDiffusion: TiledConfiguration, teaCache: TeaCacheConfiguration,
     causalInference: (Int, pad: Int), cfgZeroStar: CfgZeroStarConfiguration,
     isBF16: Bool, weightsCache: WeightsCache, scheduler: Denoiser.Scheduler = .samplerDefault,
-    of: FloatType.Type
+    selfRefine: SelfRefine.Configuration? = nil, of: FloatType.Type
   ) -> any Sampler<FloatType, UNetWrapper<FloatType>> {
+    // Self-Refine runs on the samplers that support it, for image models that run the ComfyUI
+    // samplers (not Würstchen or MiniMax H3), not SeedVR2, and not with TeaCache: its skip test
+    // compares timestep modulations, which are the same for every sub-step at one sigma, so it would
+    // serve cached results. Elsewhere the setting is ignored.
+    if let selfRefine, type.supportsSelfRefine, !ImageGeneratorUtils.isVideoModel(version),
+      version != .seedvr2_3b, version != .seedvr2_7b,
+      LocalImageGenerator.runsComfySamplers(version), teaCache.threshold <= 0
+    {
+      return sampler(
+        from: type, isCfgEnabled: isCfgEnabled, filePath: filePath, modifier: modifier,
+        version: version, audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
+        dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
+        activationQkScaling: activationQkScaling, activationProjScaling: activationProjScaling,
+        activationFfnProjUpScaling: activationFfnProjUpScaling,
+        activationFfnScaling: activationFfnScaling, usesFlashAttention: usesFlashAttention,
+        usesSolAttention: usesSolAttention, solAttentionStart: solAttentionStart,
+        solAttentionTau: solAttentionTau, objective: objective, upcastAttention: upcastAttention,
+        externalOnDemand: externalOnDemand, injectControls: injectControls,
+        injectT2IAdapters: injectT2IAdapters, injectAttentionKV: injectAttentionKV,
+        injectIPAdapterLengths: injectIPAdapterLengths, lora: lora,
+        isGuidanceEmbedEnabled: isGuidanceEmbedEnabled, isQuantizedModel: isQuantizedModel,
+        canRunLoRASeparately: canRunLoRASeparately,
+        stochasticSamplingGamma: stochasticSamplingGamma, conditioning: conditioning,
+        parameterization: parameterization, tiledDiffusion: tiledDiffusion, teaCache: teaCache,
+        causalInference: causalInference, cfgZeroStar: cfgZeroStar, isBF16: isBF16,
+        weightsCache: weightsCache, scheduler: scheduler, of: FloatType.self
+      ).refining(selfRefine)
+    }
     // The ComfyUI samplers don't run on Würstchen's cosine schedule or on MiniMax H3's joint video
     // and audio latent (their multistep history would have to go through `sampleScaledAdd`'s
     // per-modality sigmas, Sampler.swift); those models get the nearest Draw Things sampler.
@@ -4790,7 +4822,7 @@ extension LocalImageGenerator {
       conditioning: conditioning, parameterization: denoiserParameterization,
       tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
       cfgZeroStar: cfgZeroStar, isBF16: isBF16, weightsCache: weightsCache,
-      scheduler: scheduler, of: FloatType.self)
+      scheduler: scheduler, selfRefine: selfRefine, of: FloatType.self)
     let initTimestep = sampler.timestep(for: hiresFixStrength, sampling: sampling)
     let hiresFixEnabled =
       configuration.hiresFix && initTimestep.startStep > 0 && configuration.hiresFixStartWidth > 0
@@ -6229,7 +6261,7 @@ extension LocalImageGenerator {
       conditioning: conditioning, parameterization: denoiserParameterization,
       tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
       cfgZeroStar: cfgZeroStar, isBF16: isBF16, weightsCache: weightsCache,
-      scheduler: scheduler, of: FloatType.self)
+      scheduler: scheduler, selfRefine: selfRefine, of: FloatType.self)
     let initTimestep = sampler.timestep(for: strength, sampling: sampling)
     guard
       initTimestep.startStep > 0 || modelVersion == .svdI2v || modelVersion == .seedvr2_3b
@@ -7851,7 +7883,7 @@ extension LocalImageGenerator {
       conditioning: conditioning, parameterization: denoiserParameterization,
       tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
       cfgZeroStar: cfgZeroStar, isBF16: isBF16, weightsCache: weightsCache,
-      scheduler: scheduler, of: FloatType.self)
+      scheduler: scheduler, selfRefine: selfRefine, of: FloatType.self)
     let initTimestep = sampler.timestep(for: strength, sampling: sampling)
     let graph = DynamicGraph()
     if externalOnDemand
@@ -8823,7 +8855,7 @@ extension LocalImageGenerator {
       conditioning: conditioning, parameterization: denoiserParameterization,
       tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
       cfgZeroStar: cfgZeroStar, isBF16: isBF16, weightsCache: weightsCache,
-      scheduler: scheduler, of: FloatType.self)
+      scheduler: scheduler, selfRefine: selfRefine, of: FloatType.self)
     let initTimestep = sampler.timestep(for: strength, sampling: sampling)
     let graph = DynamicGraph()
     if externalOnDemand
