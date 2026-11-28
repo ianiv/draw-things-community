@@ -119,10 +119,12 @@ public enum SelfRefine {
     }
   }
 
-  /// Raised by a sampler's cancellation handler, so `run` can stop between sub-steps. A sampler
-  /// can't re-report a step through `feedback` to learn about a cancel: Atelier reads a repeated
-  /// last step as the end of sampling. Lock-protected because the handler runs on the caller's
-  /// thread while the sampler runs on its own queue.
+  /// Raised by a sampler's cancellation handler, so `run` stops refinement between sub-steps
+  /// (progress stays one `feedback` per step: Atelier reads a repeated last step as the end of
+  /// sampling). A cancelled refinement then reports the next step once, as the loop would have;
+  /// MediaGenerationKit swallows it (its feedback returns false while cancelled, without a state
+  /// update) and records the cancel. Lock-protected because the handler runs on the caller's thread
+  /// while the sampler runs on its own queue.
   public final class CancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var raised = false
