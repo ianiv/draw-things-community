@@ -6,13 +6,15 @@ import NNC
 /// and asks the model again, a few times, before taking the step. Positions whose prediction stops
 /// changing (the paper's uncertainty, Eq. 10) are frozen, and a step stops early once nearly all of
 /// them are. The sub-step loop follows Kijai's `sample_selfrefinevideo` (ComfyUI-KJNodes,
-/// nodes/samplers, GPL-3.0): a fresh noise draw per sub-step, the certain mask as a union with the
+/// nodes/model_optimization_nodes.py, GPL-3.0): a fresh noise draw per sub-step, the certain mask as a union with the
 /// previous sub-step's, 0.999 as the share that ends a step, and the frozen positions' latents and
 /// predictions carried over. Partial perturbation (`perturb` < 1, keeping part of the current noise)
 /// is an idea from ComfyUI-SelfRefiningSamplerPlus; its formula here is derived below, not taken from
 /// that code. Two differences from KJNodes: uncertainty is the paper's mean |ΔD| over channels (L1),
 /// not KJNodes' L2 norm divided by the channel count, and the loop runs inside each sampler's own
-/// step (`run`), so its step math, guidance, controls and inpainting stay the sampler's.
+/// step (`run`), so its step math, guidance, controls and inpainting stay the sampler's. As in the
+/// paper and in KJNodes (which sets `x = x_in` for every sub-step after the first), the step is then
+/// taken from the refined input x_in with its prediction, not from the original x.
 public enum SelfRefine {
   /// The share of certain positions after which a step stops refining (KJNodes'
   /// `certain_percentage` default). Not a setting.
@@ -224,7 +226,9 @@ extension DynamicGraph.Tensor: SelfRefine.Latent where Element: BinaryFloatingPo
   }
 
   /// `previous .* m + self .* (1 − m)`, with the mask uploaded as one channel that broadcasts over
-  /// the channels, as the samplers' inpainting mask does.
+  /// the channels, as the samplers' inpainting mask does. Both masks are uploaded rather than
+  /// computing 1 − m on the device: s4nnc has no scalar-minus-tensor, and the alternative
+  /// `self + (previous − self) .* m` doesn't give `previous` exactly in half precision.
   public func blended(
     withPrevious previous: DynamicGraph.Tensor<Element>, keepingPreviousWhere mask: [Bool]
   ) -> DynamicGraph.Tensor<Element> {
