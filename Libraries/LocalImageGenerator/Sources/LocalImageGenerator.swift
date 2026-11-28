@@ -9623,6 +9623,21 @@ extension SamplerType {
     default: return self
     }
   }
+
+  /// Whether the sampler runs `SelfRefine`'s sub-steps: the samplers whose step re-evaluates cleanly
+  /// at a fixed sigma (EulerASampler, DDIMSampler, DPMPP2MSampler, ComfyMultistepSampler). Listed
+  /// one by one because Euler A Substep shares EulerASampler but runs its own manual timesteps; LCM,
+  /// TCD, UniPC, PLMS and the DPM++ SDE family don't refine.
+  public var supportsSelfRefine: Bool {
+    switch self {
+    case .eulerA, .eulerATrailing, .eulerAAYS, .DDIM, .dDIMTrailing, .dPMPP2MKarras, .DPMPP2MAYS,
+      .dPMPP2MTrailing, .DPMPP2MSDE, .resMultistep, .heun, .ERSDE:
+      return true
+    case .PLMS, .dPMPPSDEKarras, .uniPC, .LCM, .eulerASubstep, .dPMPPSDESubstep, .TCD,
+      .dPMPPSDETrailing, .DPMPPSDEAYS, .uniPCTrailing, .uniPCAYS, .tCDTrailing:
+      return false
+    }
+  }
 }
 
 extension LocalImageGenerator {

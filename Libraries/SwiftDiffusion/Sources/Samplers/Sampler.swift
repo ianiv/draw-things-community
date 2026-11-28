@@ -300,10 +300,16 @@ public protocol Sampler<FloatType, UNet> {
 
   // Whether we need to scale the sample at a particular intermediate step.
   func sampleScaleFactor(at step: Float, sampling: Sampling) -> Float
+
+  /// A copy that refines its steps with `SelfRefine` (nil turns it off). Samplers without the
+  /// sub-step loop return themselves, so the setting is ignored for them.
+  func refining(_ configuration: SelfRefine.Configuration?) -> Self
 }
 
 extension Sampler {
   public var suffix: String { teaCache.suffix(for: version) }
+
+  public func refining(_ configuration: SelfRefine.Configuration?) -> Self { self }
 
   public func sampleAdd<T: TensorNumeric & BinaryFloatingPoint>(
     _ sample: DynamicGraph.Tensor<T>, noise: DynamicGraph.Tensor<T>,
