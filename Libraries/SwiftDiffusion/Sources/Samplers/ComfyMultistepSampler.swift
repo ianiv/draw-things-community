@@ -735,9 +735,6 @@ extension ComfyMultistepSampler: Sampler {
           unets.append(unet)
         }
         var denoised = denoise(x, sigma: sigma, nextSigma: nextSigma, step: i, evaluation: 0)
-        if isNaN(denoised.rawValue.toCPU()) {
-          return .failure(SamplerError.isNaN)
-        }
         // Self-Refine on the prediction itself (the model's output here is D), before the step
         // math: Heun's corrector then runs once from the refined x and D, the SDE samplers draw
         // their step noise afterwards, and the multistep history gets the refined D as current only.
@@ -776,6 +773,11 @@ extension ComfyMultistepSampler: Sampler {
           case .notANumber:
             return .failure(SamplerError.isNaN)
           }
+        }
+        // Checked after refinement, as DPM++ 2M checks its output, so the prediction the step math
+        // takes is the one checked.
+        if isNaN(denoised.rawValue.toCPU()) {
+          return .failure(SamplerError.isNaN)
         }
         if kind == .heun {
           let step = steps.heunStep(k)
