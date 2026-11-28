@@ -53,6 +53,8 @@ where UNet.FloatType == FloatType {
   public let isBF16: Bool
   private let discretization: Discretization
   private let weightsCache: WeightsCache
+  /// Refines the steps it names with `SelfRefine`; nil (the default) samples as before.
+  public var selfRefine: SelfRefine.Configuration? = nil
   public init(
     kind: Denoiser.ComfySampler, filePath: String, modifier: SamplerModifier, version: ModelVersion,
     audioShiftRatio: Float, qkNorm: Bool,
@@ -113,6 +115,12 @@ where UNet.FloatType == FloatType {
 }
 
 extension ComfyMultistepSampler: Sampler {
+  public func refining(_ configuration: SelfRefine.Configuration?) -> Self {
+    var sampler = self
+    sampler.selfRefine = configuration
+    return sampler
+  }
+
   public func sample(
     _ x_T: DynamicGraph.Tensor<FloatType>, unets existingUNets: [UNet?],
     sample: DynamicGraph.Tensor<FloatType>?, conditionImage: DynamicGraph.Tensor<FloatType>?,
@@ -135,6 +143,19 @@ extension ComfyMultistepSampler: Sampler {
   ) -> Result<SamplerOutput<FloatType, UNet>, Error> {
     guard endStep.integral > startStep.integral else {
       return .success(SamplerOutput(x: x_T, unets: [nil]))
+    }
+    // With Self-Refine on, a cancel also raises this flag, so it stops between sub-steps; off, the
+    // handlers register exactly as before.
+    let selfRefineCancelled = SelfRefine.CancelFlag()
+    func registerCancellation(_ handler: @escaping () -> Void) {
+      guard selfRefine != nil else {
+        cancellation(handler)
+        return
+      }
+      cancellation {
+        selfRefineCancelled.raise()
+        handler()
+      }
     }
     var x = x_T
     let batchSize = x.shape[0]
@@ -316,7 +337,7 @@ extension ComfyMultistepSampler: Sampler {
       defer {
         cancellation {}  // In this way, we are not holding the graph any more.
       }
-      cancellation {
+      registerCancellation {
         unet.cancel()
       }
       let referenceImageCount = referenceImages.count
@@ -589,6 +610,8 @@ extension ComfyMultistepSampler: Sampler {
       }
       var oldDenoised: DynamicGraph.Tensor<FloatType>? = nil
       var olderDenoised: DynamicGraph.Tensor<FloatType>? = nil
+      // Self-Refine's fresh noise, allocated on its first draw.
+      var selfRefineNoise: DynamicGraph.Tensor<FloatType>? = nil
       for i in startStep.integral..<endStep.integral {
         let k = i - startStep.integral
         let sigma = steps.sigmas[k]
@@ -659,7 +682,7 @@ extension ComfyMultistepSampler: Sampler {
             indexOffset = i
           }
           unet = UNet()
-          cancellation {
+          registerCancellation {
             unet.cancel()
           }
           currentModelVersion = refiner.version
@@ -711,9 +734,48 @@ extension ComfyMultistepSampler: Sampler {
           refinerKickIn = -1
           unets.append(unet)
         }
-        let denoised = denoise(x, sigma: sigma, nextSigma: nextSigma, step: i, evaluation: 0)
+        var denoised = denoise(x, sigma: sigma, nextSigma: nextSigma, step: i, evaluation: 0)
         if isNaN(denoised.rawValue.toCPU()) {
           return .failure(SamplerError.isNaN)
+        }
+        // Self-Refine on the prediction itself (the model's output here is D), before the step
+        // math: Heun's corrector then runs once from the refined x and D, the SDE samplers draw
+        // their step noise afterwards, and the multistep history gets the refined D as current only.
+        // The step's coefficients don't change (same sigma).
+        if let selfRefine, selfRefine.refines(step: i) {
+          // How the inpainting below noises `sample`, at the sigma the model is told.
+          let scale: SelfRefine.Scale = isFlow ? .flow(sigma: sigma) : .ve(sigma: sigma)
+          // Copied, so a later model call can't reuse the buffer the loop still holds.
+          let output = denoised.copied()
+          let outcome = SelfRefine.run(
+            x: x, output: output, denoised: output, configuration: selfRefine, scale: scale,
+            noise: {
+              let noise = selfRefineNoise ?? graph.variable(like: x)
+              selfRefineNoise = noise
+              noise.randn(std: 1, mean: 0)
+              return noise
+            },
+            evaluate: { x in
+              let denoised = denoise(
+                x, sigma: sigma, nextSigma: nextSigma, step: i, evaluation: 0
+              ).copied()
+              guard !selfRefineCancelled.isRaised else { return nil }
+              return (denoised, denoised)
+            }, isCancelled: { selfRefineCancelled.isRaised },
+            log: SelfRefine.logger.map { logger in { logger("self-refine step \(i) \($0)") } })
+          switch outcome {
+          case .refined(let refinedX, let refinedDenoised):
+            x = refinedX
+            denoised = refinedDenoised
+          case .cancelled:
+            // Callers learn of a cancel from `feedback` returning false (MediaGenerationKit's
+            // `wasCancelled`), which without refinement happens when the next step reports. Report
+            // that next step once, as the loop would have, so a cancel isn't read as a failure.
+            _ = feedback(i + 1 - startStep.integral, nil)
+            return .failure(SamplerError.cancelled(unets))
+          case .notANumber:
+            return .failure(SamplerError.isNaN)
+          }
         }
         if kind == .heun {
           let step = steps.heunStep(k)

@@ -43,6 +43,8 @@ where UNet.FloatType == FloatType {
   public let isBF16: Bool
   private let discretization: Discretization
   private let weightsCache: WeightsCache
+  /// Refines the steps it names with `SelfRefine`; nil (the default) samples as before.
+  public var selfRefine: SelfRefine.Configuration? = nil
   public init(
     filePath: String, modifier: SamplerModifier, version: ModelVersion,
     audioShiftRatio: Float, qkNorm: Bool,
@@ -103,6 +105,12 @@ where UNet.FloatType == FloatType {
 }
 
 extension DPMPP2MSampler: Sampler {
+  public func refining(_ configuration: SelfRefine.Configuration?) -> Self {
+    var sampler = self
+    sampler.selfRefine = configuration
+    return sampler
+  }
+
   public func sample(
     _ x_T: DynamicGraph.Tensor<FloatType>, unets existingUNets: [UNet?],
     sample: DynamicGraph.Tensor<FloatType>?, conditionImage: DynamicGraph.Tensor<FloatType>?,
@@ -125,6 +133,19 @@ extension DPMPP2MSampler: Sampler {
   ) -> Result<SamplerOutput<FloatType, UNet>, Error> {
     guard endStep.integral > startStep.integral else {
       return .success(SamplerOutput(x: x_T, unets: [nil]))
+    }
+    // With Self-Refine on, a cancel also raises this flag, so it stops between sub-steps; off, the
+    // handlers register exactly as before.
+    let selfRefineCancelled = SelfRefine.CancelFlag()
+    func registerCancellation(_ handler: @escaping () -> Void) {
+      guard selfRefine != nil else {
+        cancellation(handler)
+        return
+      }
+      cancellation {
+        selfRefineCancelled.raise()
+        handler()
+      }
     }
     var x = x_T
     let batchSize = x.shape[0]
@@ -271,7 +292,7 @@ extension DPMPP2MSampler: Sampler {
       defer {
         cancellation {}  // In this way, we are not holding the graph any more.
       }
-      cancellation {
+      registerCancellation {
         unet.cancel()
       }
       let referenceImageCount = referenceImages.count
@@ -373,6 +394,8 @@ extension DPMPP2MSampler: Sampler {
         }
       }
       var oldDenoised: DynamicGraph.Tensor<FloatType>? = nil
+      // Self-Refine's fresh noise, allocated on its first draw.
+      var selfRefineNoise: DynamicGraph.Tensor<FloatType>? = nil
       for i in startStep.integral..<endStep.integral {
         let sigma: Double
         if i == startStep.integral && Float(startStep.integral) != startStep.fractional {
@@ -392,15 +415,6 @@ extension DPMPP2MSampler: Sampler {
         }
         let alphaCumprod = discretization.alphaCumprod(from: sigma)
         let sqrtAlphaCumprod = alphaCumprod.squareRoot()
-        let input: DynamicGraph.Tensor<FloatType>
-        switch discretization.objective {
-        case .u(_):
-          input = x
-        case .v, .epsilon:
-          input = Float(sqrtAlphaCumprod) * x
-        case .edm(let sigmaData):
-          input = Float(1.0 / (sigma * sigma + sigmaData * sigmaData).squareRoot()) * x
-        }
         let rawValue: Tensor<FloatType>? =
           (i > max(startStep.integral, sampling.steps / 2) || i % 2 == 1)
           ? (oldDenoised.map { unet.decode($0) })?.rawValue.toCPU() : nil
@@ -474,7 +488,7 @@ extension DPMPP2MSampler: Sampler {
             indexOffset = i
           }
           unet = UNet()
-          cancellation {
+          registerCancellation {
             unet.cancel()
           }
           currentModelVersion = refiner.version
@@ -547,50 +561,44 @@ extension DPMPP2MSampler: Sampler {
           conditions: conditions, referenceImageCount: referenceImageCount,
           referenceAudioCount: referenceAudioCount,
           version: currentModelVersion, modifier: modifier, isCfgEnabled: isCfgEnabled)
-        let et: DynamicGraph.Tensor<FloatType>
-        if version == .svdI2v, let textGuidanceVector = textGuidanceVector,
-          let condAugFrames = condAugFrames
-        {
-          xIn[0..<batchSize, 0..<startHeight, 0..<startWidth, 0..<channels] = input
-          xIn[0..<batchSize, 0..<startHeight, 0..<startWidth, channels..<(channels * 2)] =
-            condAugFrames
-          let injectedIPAdapters = ControlModel<FloatType>
-            .injectedIPAdapters(
-              injecteds: injectedControls, step: i, version: unet.version,
-              usesFlashAttention: usesFlashAttention != .none, inputs: xIn, t, injectedControlsC,
-              tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
-              isCfgEnabled: isCfgEnabled, index: i - startStep.integral,
-              mainUNetAndWeightMapper: unet.modelAndWeightMapper,
-              controlNets: &controlNets)
-          let injectedControlsAndAdapters = ControlModel<FloatType>
-            .injectedControlsAndAdapters(
-              injecteds: injectedControls, step: i, version: unet.version,
-              usesFlashAttention: usesFlashAttention != .none, inputs: xIn, t, injectedControlsC,
-              tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
-              isCfgEnabled: isCfgEnabled, index: i - startStep.integral,
-              mainUNetAndWeightMapper: unet.modelAndWeightMapper,
-              controlNets: &controlNets)
-          let cCond = Array(conditions[0..<(1 + (conditions.count - 1) / 2)])
-          var etCond = unet(
-            timestep: (now: cNoise, next: cNoiseNext), audioShiftRatio: audioShiftRatio,
-            inputs: xIn, t, cCond,
-            extraProjection: extraProjection,
-            injectedControlsAndAdapters: injectedControlsAndAdapters,
-            injectedIPAdapters: injectedIPAdapters, referenceImageCount: referenceImageCount,
-            referenceAudioCount: referenceAudioCount,
-            step: i, tokenLengthUncond: tokenLengthUncond,
-            tokenLengthCond: tokenLengthCond, isCfgEnabled: isCfgEnabled,
-            tiledDiffusion: tiledDiffusion,
-            controlNets: &controlNets)
-          let alpha =
-            0.001 * sharpness * (discretization.timesteps - timestep)
-            / discretization.timesteps
-          if isCfgEnabled {
-            xIn[0..<batchSize, 0..<startHeight, 0..<startWidth, channels..<(channels * 2)].full(0)
-            let cUncond = Array([conditions[0]] + conditions[(1 + (conditions.count - 1) / 2)...])
-            let etUncond = unet(
+        // The model call for this step, at x. Self-Refine calls it again on perturbed latents.
+        func evaluate(_ x: DynamicGraph.Tensor<FloatType>) -> DynamicGraph.Tensor<FloatType> {
+          let input: DynamicGraph.Tensor<FloatType>
+          switch discretization.objective {
+          case .u(_):
+            input = x
+          case .v, .epsilon:
+            input = Float(sqrtAlphaCumprod) * x
+          case .edm(let sigmaData):
+            input = Float(1.0 / (sigma * sigma + sigmaData * sigmaData).squareRoot()) * x
+          }
+          let et: DynamicGraph.Tensor<FloatType>
+          if version == .svdI2v, let textGuidanceVector = textGuidanceVector,
+            let condAugFrames = condAugFrames
+          {
+            xIn[0..<batchSize, 0..<startHeight, 0..<startWidth, 0..<channels] = input
+            xIn[0..<batchSize, 0..<startHeight, 0..<startWidth, channels..<(channels * 2)] =
+              condAugFrames
+            let injectedIPAdapters = ControlModel<FloatType>
+              .injectedIPAdapters(
+                injecteds: injectedControls, step: i, version: unet.version,
+                usesFlashAttention: usesFlashAttention != .none, inputs: xIn, t, injectedControlsC,
+                tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
+                isCfgEnabled: isCfgEnabled, index: i - startStep.integral,
+                mainUNetAndWeightMapper: unet.modelAndWeightMapper,
+                controlNets: &controlNets)
+            let injectedControlsAndAdapters = ControlModel<FloatType>
+              .injectedControlsAndAdapters(
+                injecteds: injectedControls, step: i, version: unet.version,
+                usesFlashAttention: usesFlashAttention != .none, inputs: xIn, t, injectedControlsC,
+                tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
+                isCfgEnabled: isCfgEnabled, index: i - startStep.integral,
+                mainUNetAndWeightMapper: unet.modelAndWeightMapper,
+                controlNets: &controlNets)
+            let cCond = Array(conditions[0..<(1 + (conditions.count - 1) / 2)])
+            var etCond = unet(
               timestep: (now: cNoise, next: cNoiseNext), audioShiftRatio: audioShiftRatio,
-              inputs: xIn, t, cUncond,
+              inputs: xIn, t, cCond,
               extraProjection: extraProjection,
               injectedControlsAndAdapters: injectedControlsAndAdapters,
               injectedIPAdapters: injectedIPAdapters, referenceImageCount: referenceImageCount,
@@ -599,66 +607,155 @@ extension DPMPP2MSampler: Sampler {
               tokenLengthCond: tokenLengthCond, isCfgEnabled: isCfgEnabled,
               tiledDiffusion: tiledDiffusion,
               controlNets: &controlNets)
-            if let blur = blur {
-              let etCondDegraded = blur(inputs: etCond)[0].as(of: FloatType.self)
-              etCond = Functional.add(
-                left: etCondDegraded, right: etCond, leftScalar: alpha, rightScalar: 1 - alpha)
+            let alpha =
+              0.001 * sharpness * (discretization.timesteps - timestep)
+              / discretization.timesteps
+            if isCfgEnabled {
+              xIn[0..<batchSize, 0..<startHeight, 0..<startWidth, channels..<(channels * 2)].full(0)
+              let cUncond = Array([conditions[0]] + conditions[(1 + (conditions.count - 1) / 2)...])
+              let etUncond = unet(
+                timestep: (now: cNoise, next: cNoiseNext), audioShiftRatio: audioShiftRatio,
+                inputs: xIn, t, cUncond,
+                extraProjection: extraProjection,
+                injectedControlsAndAdapters: injectedControlsAndAdapters,
+                injectedIPAdapters: injectedIPAdapters, referenceImageCount: referenceImageCount,
+                referenceAudioCount: referenceAudioCount,
+                step: i, tokenLengthUncond: tokenLengthUncond,
+                tokenLengthCond: tokenLengthCond, isCfgEnabled: isCfgEnabled,
+                tiledDiffusion: tiledDiffusion,
+                controlNets: &controlNets)
+              if let blur = blur {
+                let etCondDegraded = blur(inputs: etCond)[0].as(of: FloatType.self)
+                etCond = Functional.add(
+                  left: etCondDegraded, right: etCond, leftScalar: alpha, rightScalar: 1 - alpha)
+              }
+              et = etUncond + textGuidanceVector .* (etCond - etUncond)
+            } else {
+              if let blur = blur {
+                let etCondDegraded = blur(inputs: etCond)[0].as(of: FloatType.self)
+                etCond = Functional.add(
+                  left: etCondDegraded, right: etCond, leftScalar: alpha, rightScalar: 1 - alpha)
+              }
+              et = etCond
             }
-            et = etUncond + textGuidanceVector .* (etCond - etUncond)
           } else {
-            if let blur = blur {
-              let etCondDegraded = blur(inputs: etCond)[0].as(of: FloatType.self)
-              etCond = Functional.add(
-                left: etCondDegraded, right: etCond, leftScalar: alpha, rightScalar: 1 - alpha)
-            }
-            et = etCond
-          }
-        } else {
-          xIn[0..<batchSize, 0..<startHeight, 0..<startWidth, 0..<channels] = input
-          if isCfgEnabled {
-            xIn[batchSize..<(batchSize * 2), 0..<startHeight, 0..<startWidth, 0..<channels] = input
-            if xIn.shape[0] >= batchSize * 3 {
-              xIn[
-                (batchSize * 2)..<(batchSize * 3), 0..<startHeight, 0..<startWidth, 0..<channels] =
+            xIn[0..<batchSize, 0..<startHeight, 0..<startWidth, 0..<channels] = input
+            if isCfgEnabled {
+              xIn[batchSize..<(batchSize * 2), 0..<startHeight, 0..<startWidth, 0..<channels] =
                 input
+              if xIn.shape[0] >= batchSize * 3 {
+                xIn[
+                  (batchSize * 2)..<(batchSize * 3), 0..<startHeight, 0..<startWidth, 0..<channels] =
+                  input
+              }
+            }
+            let injectedIPAdapters = ControlModel<FloatType>
+              .injectedIPAdapters(
+                injecteds: injectedControls, step: i, version: unet.version,
+                usesFlashAttention: usesFlashAttention != .none, inputs: xIn, t, injectedControlsC,
+                tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
+                isCfgEnabled: isCfgEnabled, index: i - startStep.integral,
+                mainUNetAndWeightMapper: unet.modelAndWeightMapper,
+                controlNets: &controlNets)
+            let injectedControlsAndAdapters = ControlModel<FloatType>
+              .injectedControlsAndAdapters(
+                injecteds: injectedControls, step: i, version: unet.version,
+                usesFlashAttention: usesFlashAttention != .none, inputs: xIn, t, injectedControlsC,
+                tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
+                isCfgEnabled: isCfgEnabled, index: i - startStep.integral,
+                mainUNetAndWeightMapper: unet.modelAndWeightMapper,
+                controlNets: &controlNets)
+            let etOut = unet(
+              timestep: (now: cNoise, next: cNoiseNext), audioShiftRatio: audioShiftRatio,
+              inputs: xIn, t, conditions,
+              extraProjection: extraProjection,
+              injectedControlsAndAdapters: injectedControlsAndAdapters,
+              injectedIPAdapters: injectedIPAdapters, referenceImageCount: referenceImageCount,
+              referenceAudioCount: referenceAudioCount,
+              step: i, tokenLengthUncond: tokenLengthUncond,
+              tokenLengthCond: tokenLengthCond, isCfgEnabled: isCfgEnabled,
+              tiledDiffusion: tiledDiffusion,
+              controlNets: &controlNets)
+            let alpha =
+              0.001 * sharpness * (discretization.timesteps - timestep)
+              / discretization.timesteps
+            et = applyCfg(
+              etOut: etOut, blur: blur, batchSize: batchSize, startHeight: startHeight,
+              startWidth: startWidth, channels: channels, isCfgEnabled: isCfgEnabled,
+              textGuidanceScale: textGuidanceScale, imageGuidanceScale: imageGuidanceScale,
+              alpha: alpha, modifier: modifier, step: i, isBatchEnabled: isBatchEnabled,
+              cfgZeroStar: cfgZeroStar)
+          }
+          return et
+        }
+        var et = evaluate(x)
+        if let selfRefine, selfRefine.refines(step: i) {
+          // This step's prediction, as the step math below computes `denoised`. The refined one
+          // becomes `oldDenoised` for the next step; earlier history is untouched.
+          let stepSigma = (now: Float(sigma), next: Float(sigmas[i + 1]))
+          func denoisedOf(_ x: DynamicGraph.Tensor<FloatType>, _ et: DynamicGraph.Tensor<FloatType>)
+            -> DynamicGraph.Tensor<FloatType>
+          {
+            switch discretization.objective {
+            case .u(_):
+              return sampleScaledAdd(x, et, sigma: stepSigma, version: currentModelVersion) {
+                sigma in
+                let delta = sigma.now - sigma.next
+                let velocityScale = delta > 0 ? (stepSigma.now - stepSigma.next) / delta : 0
+                return (1, -sigma.now * velocityScale)
+              }
+            case .v:
+              return Functional.add(
+                left: x, right: et, leftScalar: Float(1.0 / (sigma * sigma + 1)),
+                rightScalar: Float(-sigma * sqrtAlphaCumprod))
+            case .epsilon:
+              let denoised = Functional.add(
+                left: x, right: et, leftScalar: 1, rightScalar: Float(-sigma))
+              return version == .kandinsky21 ? clipDenoised(denoised) : denoised
+            case .edm(let sigmaData):
+              let sigmaData2 = sigmaData * sigmaData
+              return Functional.add(
+                left: x, right: et, leftScalar: Float(sigmaData2 / (sigma * sigma + sigmaData2)),
+                rightScalar: Float(sigma * sigmaData / (sigma * sigma + sigmaData2).squareRoot()))
             }
           }
-          let injectedIPAdapters = ControlModel<FloatType>
-            .injectedIPAdapters(
-              injecteds: injectedControls, step: i, version: unet.version,
-              usesFlashAttention: usesFlashAttention != .none, inputs: xIn, t, injectedControlsC,
-              tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
-              isCfgEnabled: isCfgEnabled, index: i - startStep.integral,
-              mainUNetAndWeightMapper: unet.modelAndWeightMapper,
-              controlNets: &controlNets)
-          let injectedControlsAndAdapters = ControlModel<FloatType>
-            .injectedControlsAndAdapters(
-              injecteds: injectedControls, step: i, version: unet.version,
-              usesFlashAttention: usesFlashAttention != .none, inputs: xIn, t, injectedControlsC,
-              tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
-              isCfgEnabled: isCfgEnabled, index: i - startStep.integral,
-              mainUNetAndWeightMapper: unet.modelAndWeightMapper,
-              controlNets: &controlNets)
-          let etOut = unet(
-            timestep: (now: cNoise, next: cNoiseNext), audioShiftRatio: audioShiftRatio,
-            inputs: xIn, t, conditions,
-            extraProjection: extraProjection,
-            injectedControlsAndAdapters: injectedControlsAndAdapters,
-            injectedIPAdapters: injectedIPAdapters, referenceImageCount: referenceImageCount,
-            referenceAudioCount: referenceAudioCount,
-            step: i, tokenLengthUncond: tokenLengthUncond,
-            tokenLengthCond: tokenLengthCond, isCfgEnabled: isCfgEnabled,
-            tiledDiffusion: tiledDiffusion,
-            controlNets: &controlNets)
-          let alpha =
-            0.001 * sharpness * (discretization.timesteps - timestep)
-            / discretization.timesteps
-          et = applyCfg(
-            etOut: etOut, blur: blur, batchSize: batchSize, startHeight: startHeight,
-            startWidth: startWidth, channels: channels, isCfgEnabled: isCfgEnabled,
-            textGuidanceScale: textGuidanceScale, imageGuidanceScale: imageGuidanceScale,
-            alpha: alpha, modifier: modifier, step: i, isBatchEnabled: isBatchEnabled,
-            cfgZeroStar: cfgZeroStar)
+          // How this sampler's inpainting noises `sample` (below), at this step's sigma.
+          let scale: SelfRefine.Scale
+          if case .u(_) = discretization.objective {
+            scale = .flow(sigma: sigma)
+          } else {
+            scale = .ve(sigma: sigma)
+          }
+          // Copied, so a later model call can't reuse the buffer the loop still holds.
+          let output = et.copied()
+          let outcome = SelfRefine.run(
+            x: x, output: output, denoised: denoisedOf(x, output), configuration: selfRefine,
+            scale: scale,
+            noise: {
+              let noise = selfRefineNoise ?? graph.variable(like: x)
+              selfRefineNoise = noise
+              noise.randn(std: 1, mean: 0)
+              return noise
+            },
+            evaluate: { x in
+              let et = evaluate(x).copied()
+              guard !selfRefineCancelled.isRaised else { return nil }
+              return (et, denoisedOf(x, et))
+            }, isCancelled: { selfRefineCancelled.isRaised },
+            log: SelfRefine.logger.map { logger in { logger("self-refine step \(i) \($0)") } })
+          switch outcome {
+          case .refined(let refinedX, let refinedOutput):
+            x = refinedX
+            et = refinedOutput
+          case .cancelled:
+            // Callers learn of a cancel from `feedback` returning false (MediaGenerationKit's
+            // `wasCancelled`), which without refinement happens when the next step reports. Report
+            // that next step once, as the loop would have, so a cancel isn't read as a failure.
+            _ = feedback(i + 1 - startStep.integral, nil)
+            return .failure(SamplerError.cancelled(unets))
+          case .notANumber:
+            return .failure(SamplerError.isNaN)
+          }
         }
         if isNaN(et.rawValue.toCPU()) {
           return .failure(SamplerError.isNaN)
