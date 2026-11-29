@@ -41,6 +41,12 @@ public struct LocalImageGenerator: ImageGenerator {
   /// `generate` call like `scheduler`; `sampler(from:)` drops it where it doesn't apply, and Hires
   /// Fix's second pass never gets it.
   public var selfRefine: SelfRefine.Configuration? = nil
+  /// MiniMax H3 Image text to image: for this many first steps the prompt is encoded after a black
+  /// 512×512 picture's vision tokens, as KJNodes' `MiniMaxH3PromptWeight` does in its "text with
+  /// empty image" mode (its default, `end_percent` 0.25, is the first two of six steps). Showing the
+  /// model a picture puts it in its editing behavior for the start of the run, which softens the
+  /// hard text-to-image rendering. 0 is off. Set on a copy for one `generate` call like `scheduler`.
+  public var emptyPictureSteps = 0
   private let tokenizerV1Factory: () -> TextualInversionAttentionCLIPTokenizer
   private let tokenizerV2Factory: () -> TextualInversionAttentionCLIPTokenizer
   private let tokenizerXLFactory: () -> TextualInversionAttentionCLIPTokenizer
@@ -5116,6 +5122,65 @@ extension LocalImageGenerator {
         unconditionalAttentionWeights: unconditionalAttentionWeights,
         attentionWeights: attentionWeights, version: modelVersion, tokenLength: tokenLength,
         batchSize: batchSize, hasNonOneWeights: hasNonOneWeights)
+      // `emptyPictureSteps`: the same prompt again, after "Picture 1: " and a black picture's vision
+      // tokens (KJNodes' `MiniMaxH3PromptWeight`, "text with empty image"). Only for text to image:
+      // with pictures of its own the model is editing already. The encoder is causal, so the prompt
+      // tokens differ from the plain encoding and Qwen runs again. Asking the preloader for this
+      // encoder's model lets go of the kept one first, so two copies of Qwen are never loaded.
+      var emptyPicture:
+        (
+          c: [DynamicGraph.Tensor<FloatType>], extraProjection: DynamicGraph.Tensor<FloatType>?,
+          tokenLengthUncond: Int, tokenLengthCond: Int
+        )? = nil
+      if emptyPictureSteps > 0, modelVersion == .minimaxH3Image, textImages.isEmpty {
+        let (
+          pictureTokens, picturePositions, pictureEmbedMask, pictureInjectedEmbeddings,
+          pictureUnconditionalAttentionWeights, pictureAttentionWeights, pictureHasNonOneWeights,
+          pictureTokenLengthUncond, pictureTokenLengthCond, pictureLengthsOfUncond,
+          pictureLengthsOfCond
+        ) = tokenize(
+          graph: graph, modelVersion: modelVersion, textEncoderVersion: textEncoderVersion,
+          modifier: modifier,
+          paddedTextEncodingLength: paddedTextEncodingLength, text: text, negativeText: negativeText,
+          negativePromptForImagePrior: configuration.negativePromptForImagePrior,
+          potentials: potentials, T5TextEncoder: configuration.t5TextEncoder,
+          clipL: nil, openClipG: nil, t5: nil, images: 1)
+        var (encodedTokenLengthUncond, encodedTokenLengthCond) = (
+          pictureTokenLengthUncond, pictureTokenLengthCond
+        )
+        let pictureTokenLength = max(pictureTokenLengthUncond, pictureTokenLengthCond)
+        var pictureTextEncoder = TextEncoder<FloatType>(
+          filePaths: textEncoderFiles.map { ModelZoo.filePathForModelDownloaded($0) },
+          version: modelVersion, textEncoderVersion: textEncoderVersion,
+          isCfgEnabled: isCfgEnabled,
+          usesFlashAttention: isMFAEnabled && DeviceCapability.isMFACausalAttentionMaskSupported,
+          injectEmbeddings: !pictureInjectedEmbeddings.isEmpty,
+          externalOnDemand: textEncoderExternalOnDemand,
+          deviceProperties: DeviceCapability.deviceProperties, weightsCache: weightsCache,
+          maxLength: pictureTokenLength, clipSkip: clipSkip, lora: lora)
+        pictureTextEncoder.keepsPictureSize = true
+        // Black in the engine's -1…1 image range (KJNodes passes torch.zeros in 0…1).
+        let picture = graph.variable(.GPU(0), .NHWC(1, 512, 512, 3), of: FloatType.self)
+        picture.full(-1)
+        let pictureEncodings = modelPreloader.consumeTextModels(
+          pictureTextEncoder.encode(
+            tokenLengthUncond: &encodedTokenLengthUncond, tokenLengthCond: &encodedTokenLengthCond,
+            tokens: pictureTokens, positions: picturePositions, mask: pictureEmbedMask,
+            injectedEmbeddings: pictureInjectedEmbeddings, images: [picture],
+            lengthsOfUncond: pictureLengthsOfUncond, lengthsOfCond: pictureLengthsOfCond,
+            injectedTextEmbeddings: injectedTextEmbeddings, modifier: modifier,
+            textModels: modelPreloader.retrieveTextModels(textEncoder: pictureTextEncoder)),
+          textEncoder: pictureTextEncoder)
+        let (pictureC, pictureExtraProjection) = repeatConditionsToMatchBatchSize(
+          c: pictureEncodings, extraProjection: nil,
+          unconditionalAttentionWeights: pictureUnconditionalAttentionWeights,
+          attentionWeights: pictureAttentionWeights, version: modelVersion,
+          tokenLength: pictureTokenLength, batchSize: batchSize,
+          hasNonOneWeights: pictureHasNonOneWeights)
+        emptyPicture = (
+          pictureC, pictureExtraProjection, encodedTokenLengthUncond, encodedTokenLengthCond
+        )
+      }
       guard feedback(.textEncoded, signposts, nil) else { return (nil, nil, 1) }
       var maskedImage: DynamicGraph.Tensor<FloatType>? = nil
       var mask: DynamicGraph.Tensor<FloatType>? = nil
@@ -5339,11 +5404,55 @@ extension LocalImageGenerator {
           batchSize: batchSize, version: modelVersion, image: image,
           injectedControls: injectedControls)
       }
+      // `emptyPictureSteps`: the first steps run on the empty-picture encoding, the rest continue
+      // from where they stopped on the plain prompt. The UNet is built for one text length, so each
+      // part gets its own (the preloader lets go of the first before loading the second).
+      var firstPassX_T = x_T
+      var firstPassStartStep = 0
+      if let emptyPicture = emptyPicture {
+        let split = min(emptyPictureSteps, sampling.steps)
+        guard
+          let x =
+            try? modelPreloader.consumeUNet(
+              sampler.sample(
+                x_T,
+                unets: modelPreloader.retrieveUNet(
+                  sampler: sampler, scale: firstPassScale,
+                  tokenLengthUncond: emptyPicture.tokenLengthUncond,
+                  tokenLengthCond: emptyPicture.tokenLengthCond), sample: nil,
+                conditionImage: maskedImage ?? firstPassImageCond.0,
+                referenceImages: firstPassImageCond.1,
+                referenceAudios: encodedAudioCond,
+                mask: mask, negMask: nil, conditioning: emptyPicture.c,
+                tokenLengthUncond: emptyPicture.tokenLengthUncond,
+                tokenLengthCond: emptyPicture.tokenLengthCond,
+                extraProjection: emptyPicture.extraProjection,
+                injectedControls: injectedControls, textGuidanceScale: textGuidanceScale,
+                imageGuidanceScale: imageGuidanceScale, guidanceEmbed: guidanceEmbed,
+                startStep: (integral: 0, fractional: 0),
+                endStep: (integral: split, fractional: Float(split)), originalSize: originalSize,
+                cropTopLeft: cropTopLeft, targetSize: targetSize, aestheticScore: aestheticScore,
+                negativeOriginalSize: negativeOriginalSize,
+                negativeAestheticScore: negativeAestheticScore,
+                zeroNegativePrompt: zeroNegativePrompt, refiner: refiner, fpsId: fpsId,
+                motionBucketId: motionBucketId, condAug: condAug, startFrameCfg: startFrameCfg,
+                sharpness: sharpness, sampling: sampling, cancellation: cancellation
+              ) { step, tensor in
+                feedback(.sampling(step), signposts, tensor)
+              }, sampler: sampler, scale: firstPassScale,
+              tokenLengthUncond: emptyPicture.tokenLengthUncond,
+              tokenLengthCond: emptyPicture.tokenLengthCond)
+        else {
+          return (nil, nil, 1)
+        }
+        firstPassX_T = x
+        firstPassStartStep = split
+      }
       guard
         var x =
           try? modelPreloader.consumeUNet(
             sampler.sample(
-              x_T,
+              firstPassX_T,
               unets: modelPreloader.retrieveUNet(
                 sampler: sampler, scale: firstPassScale, tokenLengthUncond: tokenLengthUncond,
                 tokenLengthCond: tokenLengthCond), sample: nil,
@@ -5354,7 +5463,7 @@ extension LocalImageGenerator {
               tokenLengthCond: tokenLengthCond, extraProjection: extraProjection,
               injectedControls: injectedControls, textGuidanceScale: textGuidanceScale,
               imageGuidanceScale: imageGuidanceScale, guidanceEmbed: guidanceEmbed,
-              startStep: (integral: 0, fractional: 0),
+              startStep: (integral: firstPassStartStep, fractional: Float(firstPassStartStep)),
               endStep: (
                 integral: sampling.steps,
                 fractional: Float(sampling.steps)
@@ -5366,7 +5475,7 @@ extension LocalImageGenerator {
               motionBucketId: motionBucketId, condAug: condAug, startFrameCfg: startFrameCfg,
               sharpness: sharpness, sampling: sampling, cancellation: cancellation
             ) { step, tensor in
-              feedback(.sampling(step), signposts, tensor)
+              feedback(.sampling(step + firstPassStartStep), signposts, tensor)
             }, sampler: sampler, scale: firstPassScale, tokenLengthUncond: tokenLengthUncond,
             tokenLengthCond: tokenLengthCond)
       else {

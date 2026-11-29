@@ -22,6 +22,10 @@ public struct TextEncoder<FloatType: TensorNumeric & BinaryFloatingPoint> {
   public let clipSkip: Int
   public let lora: [LoRAConfiguration]
   public let externalOnDemand: Bool
+  /// MiniMax H3 Image: shows Qwen each picture at its own size (rounded to 32) instead of at a
+  /// 1,024-pixel short edge. KJNodes' "text with empty image" (`MiniMaxH3PromptWeight`) tokenizes
+  /// its black 512×512 picture directly, without `MiniMaxH3ImageConditioning`'s resize.
+  public var keepsPictureSize = false
   public let deviceProperties: DeviceProperties
   private let weightsCache: WeightsCache
   public init(
@@ -67,6 +71,7 @@ private struct MiniMaxH3TextEncoderOutputKey: Hashable {
   var tokenLengthCond: Int
   var imageShapes: [[Int]]
   var imageBytes: [Data]
+  var keepsPictureSize: Bool
 }
 
 extension TextEncoder {
@@ -318,7 +323,7 @@ extension TextEncoder {
         let width = image.shape[2]
         var resizedHeight = max(32, Int((Double(height) / 32).rounded()) * 32)
         var resizedWidth = max(32, Int((Double(width) / 32).rounded()) * 32)
-        if isImageModel {
+        if isImageModel && !keepsPictureSize {
           // H3 Image puts the short edge of every reference at 1,024 pixels for Qwen
           // (ComfyUI's IMAGE_REF_SHORT_EDGE).
           let scale = 1_024 / Double(min(height, width))
@@ -615,7 +620,8 @@ extension TextEncoder {
       version: version, modifier: modifier, isCfgEnabled: isCfgEnabled,
       usesFlashAttention: usesFlashAttention, floatType: ObjectIdentifier(FloatType.self),
       tokens: encodedTokens, tokenLengthUncond: isCfgEnabled ? tokenLengthUncond : nil,
-      tokenLengthCond: tokenLengthCond, imageShapes: imageShapes, imageBytes: imageBytes)
+      tokenLengthCond: tokenLengthCond, imageShapes: imageShapes, imageBytes: imageBytes,
+      keepsPictureSize: keepsPictureSize)
   }
 
   /// Keeps CPU copies of `encodeMiniMaxH3`'s outputs. Every run makes a new DynamicGraph, so

@@ -212,6 +212,10 @@ public struct MediaGenerationPipeline: Sendable {
     public var selfRefineSubsteps = 3
     public var selfRefineThreshold: Float = 0.15
     public var selfRefinePerturb: Float = 1
+    /// MiniMax H3 Image text to image: how many first steps see the prompt after a black picture
+    /// (`LocalImageGenerator.emptyPictureSteps`, KJNodes' "text with empty image"); 0 is off.
+    /// Local generation only, like `scheduler`.
+    public var emptyPictureSteps = 0
 
     /// The engine's Self-Refine settings, nil when off or when the values refine nothing.
     public var selfRefineConfiguration: SelfRefine.Configuration? {
@@ -782,6 +786,7 @@ public struct MediaGenerationPipeline: Sendable {
                   configuration: runtimeConfiguration,
                   scheduler: configuration.scheduler,
                   selfRefine: configuration.selfRefineConfiguration,
+                  emptyPictureSteps: configuration.emptyPictureSteps,
                   image: executionInputs.image,
                   mask: executionInputs.mask,
                   hints: executionInputs.hints,
