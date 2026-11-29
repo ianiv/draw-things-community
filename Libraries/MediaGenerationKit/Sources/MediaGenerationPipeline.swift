@@ -210,7 +210,7 @@ public struct MediaGenerationPipeline: Sendable {
     public var selfRefineStart = 2
     public var selfRefineEnd = 4
     public var selfRefineSubsteps = 3
-    public var selfRefineThreshold: Float = 0.3
+    public var selfRefineThreshold: Float = 0.15
     public var selfRefinePerturb: Float = 1
 
     /// The engine's Self-Refine settings, nil when off or when the values refine nothing.
