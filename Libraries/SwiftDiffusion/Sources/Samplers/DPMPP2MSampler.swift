@@ -41,6 +41,9 @@ where UNet.FloatType == FloatType {
   public let causalInference: (Int, pad: Int)
   public let cfgZeroStar: CfgZeroStarConfiguration
   public let isBF16: Bool
+  /// What each of a MiniMax H3 Ref2VA run's references is, in the order the request gave them,
+  /// for the fixed encoder's layout; nil lays them out as before references had an order.
+  public var referenceOrder: [MiniMaxH3ReferenceBlock.Kind]? = nil
   private let discretization: Discretization
   private let weightsCache: WeightsCache
   /// Refines the steps it names with `SelfRefine`; nil (the default) samples as before.
@@ -105,6 +108,12 @@ where UNet.FloatType == FloatType {
 }
 
 extension DPMPP2MSampler: Sampler {
+  public func ordering(_ order: [MiniMaxH3ReferenceBlock.Kind]?) -> Self {
+    var sampler = self
+    sampler.referenceOrder = order
+    return sampler
+  }
+
   public func refining(_ configuration: SelfRefine.Configuration?) -> Self {
     var sampler = self
     sampler.selfRefine = configuration
@@ -264,7 +273,7 @@ extension DPMPP2MSampler: Sampler {
           tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond, lora: lora,
           tiledDiffusion: tiledDiffusion, teaCache: teaCache, isBF16: isBF16,
           injectedControls: injectedControls, referenceImages: referenceImages,
-          referenceAudios: referenceAudios)
+          referenceAudios: referenceAudios, referenceOrder: referenceOrder)
         conditions = vector + encodings
         injectedControlsC = injectedControls.map {
           $0.model.encode(
@@ -483,7 +492,8 @@ extension DPMPP2MSampler: Sampler {
                 startWidth: startWidth, tokenLengthUncond: tokenLengthUncond,
                 tokenLengthCond: tokenLengthCond, lora: lora, tiledDiffusion: tiledDiffusion,
                 teaCache: teaCache, isBF16: isBF16, injectedControls: injectedControls,
-                referenceImages: referenceImages, referenceAudios: referenceAudios
+                referenceImages: referenceImages, referenceAudios: referenceAudios,
+                referenceOrder: referenceOrder
               ).0
             indexOffset = i
           }

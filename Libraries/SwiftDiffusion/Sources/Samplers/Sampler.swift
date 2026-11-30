@@ -304,6 +304,11 @@ public protocol Sampler<FloatType, UNet> {
   /// A copy that refines its steps with `SelfRefine` (nil turns it off). Samplers without the
   /// sub-step loop return themselves, so the setting is ignored for them.
   func refining(_ configuration: SelfRefine.Configuration?) -> Self
+
+  /// A copy whose fixed encoder lays out MiniMax H3 Ref2VA references in `order`
+  /// (`MiniMaxH3ReferenceBlock.layout`); nil keeps the layout from before references had an
+  /// order. Every sampler carries it to the fixed encoder, so there is no default.
+  func ordering(_ order: [MiniMaxH3ReferenceBlock.Kind]?) -> Self
 }
 
 extension Sampler {

@@ -636,7 +636,8 @@ extension ModelPreloader {
               startHeight: startHeight,
               startWidth: startWidth, tokenLengthUncond: 77, tokenLengthCond: 77, lora: [],
               tiledDiffusion: tiledDiffusion, teaCache: teaCache, isBF16: false,
-              injectedControls: [], referenceImages: [], referenceAudios: []
+              injectedControls: [], referenceImages: [], referenceAudios: [],
+              referenceOrder: nil
             ).0  // No need to pass lora, one off use.
         }
         let _ = unet.compileModel(

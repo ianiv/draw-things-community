@@ -227,6 +227,7 @@ extension UNetFixedEncoder {
       model: ControlModel<FloatType>, hints: [([DynamicGraph.Tensor<FloatType>], Float)]
     )], referenceImages: [DynamicGraph.Tensor<FloatType>],
     referenceAudios: [DynamicGraph.Tensor<FloatType>],
+    referenceOrder: [MiniMaxH3ReferenceBlock.Kind]?,
     headIntervals: [(Float, Float)]? = nil
   ) -> ([DynamicGraph.AnyTensor], ModelWeightMapper?) {
     func valueOr(
@@ -317,36 +318,67 @@ extension UNetFixedEncoder {
         .GPU(0), .NHWC(textBatchSize, textLength + mediaLength, 1, 128), of: FloatType.self)
       rotary.full(0)
       let textLengths = isCfgEnabled ? [tokenLengthUncond, tokenLengthCond] : [tokenLengthCond]
-      for (batch, length) in textLengths.enumerated() {
-        let contextLength = length + visionLength
-        // References take their turn on the clock the generated video and audio share: a picture
-        // one unit, a clip one latent frame after another, spaced as the generated frames are.
-        var positions = [(height: Int, width: Int, position: Float)]()
-        var clock = Double(contextLength)
-        for (index, image) in referenceImages.enumerated() {
-          guard modifier != .fl2va else {
-            positions.append(
-              (
-                height: image.shape[1], width: image.shape[2],
-                position: Float(contextLength) + (index == 0 ? 0 : Float(frames - 1) * 5 / 3)
-              ))
-            continue
-          }
-          for frame in 0..<image.shape[0] {
-            positions.append(
-              (height: image.shape[1], width: image.shape[2], position: Float(clock)))
-            clock += image.shape[0] == 1 ? 1 : 5.0 / 3.0 * (frame % 5 == 0 ? 1 : 4)
+      // References take their turn on the clock the generated video and audio share, in the order
+      // the request gave them (`MiniMaxH3ReferenceBlock.layout`). `referenceOrder` says what each
+      // tensor is: a picture or a clip from `referenceImages`, a clip's soundtrack or an audio
+      // file from `referenceAudios`, each list in that order. Without one, a single-frame tensor is
+      // a picture, a stacked one a clip without its sound, and the audio files come last.
+      var referenceBlocks = [MiniMaxH3ReferenceBlock]()
+      if let referenceOrder {
+        var images = referenceImages.makeIterator()
+        var audios = referenceAudios.makeIterator()
+        for kind in referenceOrder {
+          switch kind {
+          case .picture:
+            guard let image = images.next() else { preconditionFailure() }
+            referenceBlocks.append(.picture(height: image.shape[1], width: image.shape[2]))
+          case .clip(let sound):
+            guard let clip = images.next() else { preconditionFailure() }
+            var soundtrackLatents: Int? = nil
+            if sound {
+              guard let soundtrack = audios.next() else { preconditionFailure() }
+              soundtrackLatents = soundtrack.shape[1] / 2
+            }
+            referenceBlocks.append(
+              .clip(
+                latentFrames: clip.shape[0], height: clip.shape[1], width: clip.shape[2],
+                soundtrackLatents: soundtrackLatents))
+          case .audio:
+            guard let audio = audios.next() else { preconditionFailure() }
+            referenceBlocks.append(.audio(latents: audio.shape[1] / 2))
           }
         }
-        // Reference pictures take one position each ahead of the target (Ref2VA and H3 Image), a
-        // reference clip one per latent frame on the clock above; FL2VA's keyframes take none.
-        var mediaPosition = Float(clock)
-        let audioPositions = referenceAudios.map { audio in
-          let position = mediaPosition
-          mediaPosition += Float(audio.shape[1] / 2)
-          return (
-            length: audio.shape[1], position: position, grid: (height: Int, width: Int)?.none
-          )
+        precondition(images.next() == nil && audios.next() == nil)
+      } else {
+        referenceBlocks =
+          referenceImages.map {
+            $0.shape[0] == 1
+              ? .picture(height: $0.shape[1], width: $0.shape[2])
+              : .clip(
+                latentFrames: $0.shape[0], height: $0.shape[1], width: $0.shape[2],
+                soundtrackLatents: nil)
+          } + referenceAudios.map { .audio(latents: $0.shape[1] / 2) }
+      }
+      for (batch, length) in textLengths.enumerated() {
+        let contextLength = length + visionLength
+        let positions: [(height: Int, width: Int, position: Float)]
+        let audioPositions: [(length: Int, position: Float, grid: (height: Int, width: Int)?)]
+        let mediaPosition: Float
+        if modifier == .fl2va {
+          // FL2VA's keyframes take no turn on the clock: they sit with the first and the last
+          // generated frame.
+          positions = referenceImages.enumerated().map { index, image in
+            (
+              height: image.shape[1], width: image.shape[2],
+              position: Float(contextLength) + (index == 0 ? 0 : Float(frames - 1) * 5 / 3)
+            )
+          }
+          (_, audioPositions, mediaPosition) = MiniMaxH3ReferenceBlock.layout(
+            contextLength: contextLength,
+            blocks: referenceAudios.map { .audio(latents: $0.shape[1] / 2) })
+        } else {
+          (positions, audioPositions, mediaPosition) = MiniMaxH3ReferenceBlock.layout(
+            contextLength: contextLength, blocks: referenceBlocks)
         }
         let embedding = graph.variable(
           Tensor<FloatType>(
