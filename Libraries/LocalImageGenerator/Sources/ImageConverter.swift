@@ -2071,7 +2071,9 @@ public enum ImageConverter {
           description +=
             ", Tiled Diffusion Enabled: \(configuration.diffusionTileWidth * 64)x\(configuration.diffusionTileHeight * 64) [\(configuration.diffusionTileOverlap * 64)]"
         }
-        if modelVersion == .minimaxH3 && configuration.usesSolAttention {
+        if (modelVersion == .minimaxH3 || modelVersion == .minimaxH3Image)
+          && configuration.usesSolAttention
+        {
           json["uses_sol_attention"] = true
           json["sol_attention_start"] = configuration.solAttentionStart
           json["sol_attention_tau"] = configuration.solAttentionTau

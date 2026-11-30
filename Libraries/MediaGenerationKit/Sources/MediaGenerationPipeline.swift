@@ -193,6 +193,11 @@ public struct MediaGenerationPipeline: Sendable {
     public var causalInferencePad: Int
     public var cfgZeroStar: Bool
     public var cfgZeroInitSteps: Int
+    /// MiniMax H3's sparse (Sol) attention, from step `solAttentionStart` on; MiniMax H3 and
+    /// MiniMax H3 Image only (`LocalImageGenerator.sampler`).
+    public var usesSolAttention: Bool
+    public var solAttentionStart: Int
+    public var solAttentionTau: Float
     public var compressionArtifacts: CompressionMethod
     public var compressionArtifactsQuality: Float?
     public var colorCalibration: ColorCalibration
@@ -306,6 +311,9 @@ public struct MediaGenerationPipeline: Sendable {
       self.causalInferencePad = Int(options.causalInferencePad)
       self.cfgZeroStar = options.cfgZeroStar
       self.cfgZeroInitSteps = Int(options.cfgZeroInitSteps)
+      self.usesSolAttention = options.usesSolAttention ?? false
+      self.solAttentionStart = Int(options.solAttentionStart ?? 2)
+      self.solAttentionTau = options.solAttentionTau ?? 0.5
       self.compressionArtifacts = Self.compressionMethod(from: options.compressionArtifacts)
       self.compressionArtifactsQuality =
         options.compressionArtifactsQuality.map { quality in Float(quality) }
@@ -426,6 +434,9 @@ public struct MediaGenerationPipeline: Sendable {
       options.causalInferencePad = Int32(causalInferencePad)
       options.cfgZeroStar = cfgZeroStar
       options.cfgZeroInitSteps = Int32(cfgZeroInitSteps)
+      options.usesSolAttention = usesSolAttention
+      options.solAttentionStart = Int32(solAttentionStart)
+      options.solAttentionTau = solAttentionTau
       options.compressionArtifacts = Self.compressionArtifactsName(for: compressionArtifacts)
       options.compressionArtifactsQuality = compressionArtifactsQuality
       options.colorCalibration = Self.colorCalibrationName(for: colorCalibration)

@@ -4174,16 +4174,26 @@ extension UNetFromNNC {
           text[0..<1, 0..<text.shape[1], 0..<text.shape[2]].copied(),
           rotary[0..<1, 0..<rotary.shape[1], 0..<1, 0..<128].copied(),
         ] + restInputs[2...]
+      // Sol attention as for H3 (above): the image's queries approximate from `solAttentionStart`
+      // on, and the model is rebuilt with the approximation at that step.
+      let eligibleForApproximation = usesSolAttention && step >= solAttentionStart
+      if usesSolAttention && step == solAttentionStart {
+        let image =
+          shape[0] > 1
+          ? firstInput[0..<1, 0..<shape[1], 0..<shape[2], 0..<shape[3]].copied() : firstInput
+        unet.compile(true, inputs: [image] + modelInputs)
+      }
       guard shape[0] > 1 else {
         return DynamicGraph.Tensor<FloatType>(
-          from: unet(false, inputs: firstInput, modelInputs)[0])
+          from: unet(eligibleForApproximation, inputs: firstInput, modelInputs)[0])
       }
       // The transformer denoises one image at a time; a batch shares the conditioning.
       var velocity = graph.variable(like: firstInput)
       for i in 0..<shape[0] {
         let image = firstInput[i..<(i + 1), 0..<shape[1], 0..<shape[2], 0..<shape[3]].copied()
         velocity[i..<(i + 1), 0..<shape[1], 0..<shape[2], 0..<shape[3]] =
-          DynamicGraph.Tensor<FloatType>(from: unet(false, inputs: image, modelInputs)[0])
+          DynamicGraph.Tensor<FloatType>(
+            from: unet(eligibleForApproximation, inputs: image, modelInputs)[0])
         graph.joined()
         guard !isCancelled.load(ordering: .acquiring) else { break }
       }

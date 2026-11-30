@@ -194,7 +194,8 @@ extension LocalImageGenerator {
         causalInference: causalInference, cfgZeroStar: cfgZeroStar, isBF16: isBF16,
         weightsCache: weightsCache, scheduler: scheduler, of: FloatType.self)
     }
-    let usesSolAttention = usesSolAttention && version == .minimaxH3
+    let usesSolAttention =
+      usesSolAttention && (version == .minimaxH3 || version == .minimaxH3Image)
     let manualSubsteps: (Int) -> [Int] = {
       switch $0 {
       case 1:
