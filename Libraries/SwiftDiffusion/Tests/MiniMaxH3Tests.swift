@@ -44,7 +44,7 @@ final class MiniMaxH3Tests: XCTestCase {
               from: MiniMaxH3RotaryEmbedding(
                 textLength: 137, audioLength: 10, videoFrames: 2, videoHeight: 32,
                 videoWidth: 32, referenceImages: [(4, 6, 137)],
-                referenceAudios: [(6, 137)], visionTokenRanges: [9..<137])
+                referenceAudios: [(6, 137, nil)], visionTokenRanges: [9..<137])
             ).toGPU(0))
           let modulation = graph.variable(.GPU(0), .HWC(1, 1, 8), of: Float16.self)
           modulation.full(0.1)
@@ -419,7 +419,8 @@ final class MiniMaxH3Tests: XCTestCase {
   func testAudioReferencesAdvanceClockAndKeepStereoRowsTogether() {
     let rotary = MiniMaxH3RotaryEmbedding(
       textLength: 10, audioLength: 4, videoFrames: 1, videoHeight: 4, videoWidth: 6,
-      referenceImages: [(4, 6, 10)], referenceAudios: [(6, 11), (4, 14)], videoPosition: 16)
+      referenceImages: [(4, 6, 10)], referenceAudios: [(6, 11, nil), (4, 14, nil)],
+      videoPosition: 16)
     XCTAssertEqual(rotary.shape, [1, 36, 1, 128])
     // Image rows follow text, then each reference's left and right channel.
     for (offset, length, start) in [(16, 3, Float(11)), (22, 2, Float(14))] {
@@ -434,6 +435,122 @@ final class MiniMaxH3Tests: XCTestCase {
     // Generated audio/video both start after the references' temporal span.
     XCTAssertEqual(rotary[0, 26, 0, 0], cos(Float(16)), accuracy: 1e-6)
     XCTAssertEqual(rotary[0, 30, 0, 0], cos(Float(16)), accuracy: 1e-6)
+  }
+
+  func testReferenceLayoutWithoutOrderMatchesTheLegacyClock() {
+    // The fixed encoder's clock before references had an order: pictures and clips (a clip being
+    // its latent frames stacked) in turn, then each audio file, then the generated media.
+    let contextLength = 37
+    let visuals = [(frames: 7, height: 24, width: 40), (frames: 1, height: 32, width: 32)]
+    let audioRows = [10]
+    var positions = [(height: Int, width: Int, position: Float)]()
+    var clock = Double(contextLength)
+    for image in visuals {
+      for frame in 0..<image.frames {
+        positions.append((height: image.height, width: image.width, position: Float(clock)))
+        clock += image.frames == 1 ? 1 : 5.0 / 3.0 * (frame % 5 == 0 ? 1 : 4)
+      }
+    }
+    var mediaPosition = Float(clock)
+    let audioPositions = audioRows.map { rows in
+      let position = mediaPosition
+      mediaPosition += Float(rows / 2)
+      return (length: rows, position: position)
+    }
+    let layout = MiniMaxH3ReferenceBlock.layout(
+      contextLength: contextLength,
+      blocks: [
+        .clip(latentFrames: 7, height: 24, width: 40, soundtrackLatents: nil),
+        .picture(height: 32, width: 32), .audio(latents: 5),
+      ])
+    XCTAssertEqual(layout.images.count, positions.count)
+    for (made, expected) in zip(layout.images, positions) {
+      XCTAssertEqual(made.height, expected.height)
+      XCTAssertEqual(made.width, expected.width)
+      XCTAssertEqual(made.position, expected.position)
+    }
+    XCTAssertEqual(layout.audios.count, audioPositions.count)
+    for (made, expected) in zip(layout.audios, audioPositions) {
+      XCTAssertEqual(made.length, expected.length)
+      XCTAssertEqual(made.position, expected.position)
+      XCTAssertNil(made.grid)
+    }
+    XCTAssertEqual(layout.videoPosition, mediaPosition)
+  }
+
+  func testReferenceLayoutFollowsRequestOrder() {
+    // sglang `minimax_h3_packed_sequence_ref2va_blocks` by hand: a clip of 2 latent frames with 3
+    // latents of soundtrack, an audio file of 2 latents, then a picture, after 10 text tokens.
+    let blocks: [MiniMaxH3ReferenceBlock] = [
+      .clip(latentFrames: 2, height: 4, width: 8, soundtrackLatents: 3), .audio(latents: 2),
+      .picture(height: 4, width: 6),
+    ]
+    let layout = MiniMaxH3ReferenceBlock.layout(contextLength: 10, blocks: blocks)
+    for (made, expected) in zip(
+      layout.images.map(\.position), [10, 11 + 2.0 / 3.0, 20 + 1.0 / 3.0])
+    {
+      XCTAssertEqual(made, Float(expected), accuracy: 1e-5)
+    }
+    XCTAssertEqual(layout.images.map(\.height), [4, 4, 4])
+    XCTAssertEqual(layout.images.map(\.width), [8, 8, 6])
+    XCTAssertEqual(layout.audios.count, 2)
+    // The soundtrack starts with its clip; the clip's span (5/3 + 20/3) outlasts it.
+    XCTAssertEqual(layout.audios[0].length, 6)
+    XCTAssertEqual(layout.audios[0].position, 10)
+    XCTAssertEqual(layout.audios[0].grid?.height, 4)
+    XCTAssertEqual(layout.audios[0].grid?.width, 8)
+    XCTAssertEqual(layout.audios[1].length, 4)
+    XCTAssertEqual(layout.audios[1].position, 18 + Float(1.0 / 3.0), accuracy: 1e-5)
+    XCTAssertNil(layout.audios[1].grid)
+    XCTAssertEqual(layout.videoPosition, 21 + Float(1.0 / 3.0), accuracy: 1e-5)
+
+    // A soundtrack longer than its clip moves the clock by its own length.
+    let long = MiniMaxH3ReferenceBlock.layout(
+      contextLength: 10,
+      blocks: [
+        .clip(latentFrames: 2, height: 4, width: 8, soundtrackLatents: 12),
+        .picture(height: 4, width: 6),
+      ])
+    XCTAssertEqual(long.images.last?.position, 22)
+    XCTAssertEqual(long.videoPosition, 23)
+
+    // In the rotary rows: the soundtrack's rows are at 10, 11, 12 on each channel, pinned to the
+    // edges of the clip's 4 × 8 grid; the audio file's to the generated video's.
+    let rotary = MiniMaxH3RotaryEmbedding(
+      textLength: 0, audioLength: 4, videoFrames: 1, videoHeight: 4, videoWidth: 6,
+      referenceImages: layout.images, referenceAudios: layout.audios,
+      videoPosition: layout.videoPosition)
+    let visualRows = 2 * (2 * 4) + 2 * 3
+    XCTAssertEqual(rotary.shape, [1, visualRows + 6 + 4 + 4 + 6, 1, 128])
+    for channel in 0..<2 {
+      for i in 0..<3 {
+        let row = visualRows + channel * 3 + i
+        XCTAssertEqual(rotary[0, row, 0, 0], cos(Float(10 + i)), accuracy: 1e-6)
+        XCTAssertEqual(
+          rotary[0, row, 0, 64], cos(channel == 0 ? Float(-6.627417) : Float(27.3137085)),
+          accuracy: 1e-5)
+      }
+    }
+    let fileRow = visualRows + 6
+    let targetAudioRow = visualRows + 6 + 4
+    XCTAssertEqual(rotary[0, fileRow, 0, 0], cos(layout.audios[1].position), accuracy: 1e-6)
+    XCTAssertEqual(rotary[0, fileRow, 0, 64], rotary[0, targetAudioRow, 0, 64])
+    XCTAssertEqual(rotary[0, fileRow + 2, 0, 64], rotary[0, targetAudioRow + 2, 0, 64])
+    XCTAssertNotEqual(rotary[0, visualRows, 0, 64], rotary[0, targetAudioRow, 0, 64])
+  }
+
+  func testReferenceLabelsFollowRequestOrder() {
+    let frames = "<|vision_start|><|image_pad|><|vision_end|>"
+    XCTAssertEqual(
+      MiniMaxH3ReferenceBlock.labels(
+        [.clip(sound: true), .audio, .clip(sound: false), .picture], clipSamples: [3, 2]),
+      "<Audio 1>: <Video 1>: <0.2 seconds>\(frames)<1.0 seconds>\(frames)"
+        + "<Audio 2>: <Video 2>: <0.2 seconds>\(frames)<Picture 1>: \(frames)")
+    // Without an order: the clip, the pictures, then the audio file, as the engine always has.
+    XCTAssertEqual(
+      MiniMaxH3ReferenceBlock.labels(
+        [.clip(sound: false), .picture, .picture, .audio], clipSamples: [1]),
+      "<Video 1>: <0.0 seconds>\(frames)<Picture 1>: \(frames)<Picture 2>: \(frames)<Audio 1>: ")
   }
 
   func testAudioReferenceModulationStaysCleanAcrossTimesteps() {
@@ -497,7 +614,8 @@ final class MiniMaxH3Tests: XCTestCase {
             from: MiniMaxH3RotaryEmbedding(
               textLength: 3, audioLength: 4, videoFrames: 1, videoHeight: 2, videoWidth: 2,
               referenceImages: imageCount == 0 ? [] : [(2, 2, 3)],
-              referenceAudios: [(6, Float(3 + imageCount))], videoPosition: Float(6 + imageCount))
+              referenceAudios: [(6, Float(3 + imageCount), nil)],
+              videoPosition: Float(6 + imageCount))
           ).toGPU(0))
         let inputs: [DynamicGraph.AnyTensor] =
           [audio, text, rotary]

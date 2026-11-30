@@ -2167,25 +2167,25 @@ extension LocalImageGenerator {
         paddingToken: nil, addSpecialTokens: false, conditionalLength: 5120, modifier: .qwen3,
         potentials: potentials, startLength: 0, endLength: 0, maxLength: 0, paddingLength: 0)
     case .minimaxH3:
-      let imagePrefix =
-        (modifier == .fl2va || modifier == .ref2va) && images > 0
-        ? (1...images).map { "<Picture \($0)>: <|vision_start|><|image_pad|><|vision_end|>" }
-          .joined() : ""
-      let audioPrefix = (0..<audios).map { "<Audio \($0 + 1)>: " }.joined()
-      // A reference clip is shown two frames at a time, each pair under the time it is from:
-      // `videoFrames` frames, half a second apart. An odd frame at the end stands alone.
-      let videoPrefix =
-        videoFrames > 0
-        ? "<Video 1>: "
-          + stride(from: 0, to: videoFrames, by: 2).map {
-            String(format: "<%.1f seconds>", Double($0) / 2 + ($0 + 1 < videoFrames ? 0.25 : 0))
-              + "<|vision_start|><|image_pad|><|vision_end|>"
-          }.joined() : ""
+      // Ref2VA labels its references (`MiniMaxH3ReferenceBlock.labels`): the canvas's clip, which
+      // Qwen sees as `videoFrames` frames, then the pictures, then the audio file. FL2VA labels its
+      // keyframe pictures the same way.
+      let prefix: String
+      if modifier == .ref2va {
+        prefix = MiniMaxH3ReferenceBlock.labels(
+          (videoFrames > 0 ? [.clip(sound: false)] : [])
+            + Array(repeating: .picture, count: images) + Array(repeating: .audio, count: audios),
+          clipSamples: [videoFrames])
+      } else {
+        prefix =
+          modifier == .fl2va && images > 0
+          ? (1...images).map { "<Picture \($0)>: <|vision_start|><|image_pad|><|vision_end|>" }
+            .joined() : ""
+      }
       return tokenize(
         graph: graph, tokenizer: tokenizerQwen3MinimaxH3,
-        text: videoPrefix + imagePrefix + audioPrefix + (text.isEmpty ? " " : text),
-        negativeText: videoPrefix + imagePrefix + audioPrefix
-          + (negativeText.isEmpty ? " " : negativeText),
+        text: prefix + (text.isEmpty ? " " : text),
+        negativeText: prefix + (negativeText.isEmpty ? " " : negativeText),
         paddingToken: nil, addSpecialTokens: false, conditionalLength: 5120, modifier: .qwen3,
         potentials: potentials, startLength: 0, endLength: 0, maxLength: 0, paddingLength: 0)
     case .zImage:

@@ -344,7 +344,9 @@ extension UNetFixedEncoder {
         let audioPositions = referenceAudios.map { audio in
           let position = mediaPosition
           mediaPosition += Float(audio.shape[1] / 2)
-          return (length: audio.shape[1], position: position)
+          return (
+            length: audio.shape[1], position: position, grid: (height: Int, width: Int)?.none
+          )
         }
         let embedding = graph.variable(
           Tensor<FloatType>(

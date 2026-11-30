@@ -44,7 +44,7 @@ func MiniMaxH3AudioSigma(forVideoSigma sigma: Float, audioShiftRatio: Float) -> 
 public func MiniMaxH3RotaryEmbedding(
   textLength: Int, audioLength: Int = 0, videoFrames: Int = 0, videoHeight: Int = 0,
   videoWidth: Int = 0, referenceImages: [(height: Int, width: Int, position: Float)] = [],
-  referenceAudios: [(length: Int, position: Float)] = [],
+  referenceAudios: [(length: Int, position: Float, grid: (height: Int, width: Int)?)] = [],
   videoPosition: Float? = nil, visionTokenRanges: [Range<Int>] = []
 ) -> Tensor<Float> {
   precondition(audioLength % 2 == 0)
@@ -135,8 +135,22 @@ public func MiniMaxH3RotaryEmbedding(
     }
     for audio in referenceAudios {
       precondition(audio.length > 0 && audio.length % 2 == 0)
+      // A clip's soundtrack is pinned to the edges of the clip's own width grid, an audio file to
+      // the generated video's (sglang `minimax_h3_packed_sequence_ref2va_blocks`).
+      let edges: (left: Float, right: Float)
+      if let grid = audio.grid {
+        precondition(grid.height > 0 && grid.width > 0 && grid.width % 2 == 0)
+        let ratio = Double(grid.width) / sqrt(Double(grid.height * grid.width))
+        let left = (1 - ratio) / 2
+        let width = grid.width / 2
+        edges = (
+          Float(left * 32), Float((left + ratio * Double(width - 1) / Double(width)) * 32)
+        )
+      } else {
+        edges = (widthGrid.first!, widthGrid.last!)
+      }
       for channel in 0..<2 {
-        let spatialPosition = channel == 0 ? widthGrid.first! : widthGrid.last!
+        let spatialPosition = channel == 0 ? edges.left : edges.right
         for index in 0..<(audio.length / 2) {
           write(row: referenceRow, position: (audio.position + Float(index), 0, spatialPosition))
           referenceRow += 1
