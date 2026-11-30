@@ -61,62 +61,79 @@ extension LocalImageGenerator {
       ).segment(startFrame: audio.startFrame, videoFrames: videoFrames)
         .tensors.map { graph.variable($0.toGPU(0)) }
     case .minimaxH3:
-      guard audio.waveform.shape[0] == 1 || audio.waveform.shape[0] == 2 else { return nil }
-      guard let filePath = audio.encoderFilePath else { return nil }
-      let scaling = ModelZoo.latentsScalingForModel(model)
-      guard let mean = scaling.audioMean, let std = scaling.audioStd,
-        mean.count == 32, std.count == 32, std.allSatisfy({ $0 > 0 })
-      else { return nil }
-      let isCancelled = ManagedAtomic(false)
-      cancellation { isCancelled.store(true, ordering: .releasing) }
-      let sampleCount = audio.waveform.shape[1]
-      let inputLength = (sampleCount + 799) / 800 * 800
-      let latentLength = inputLength / 800
-      let encoder = MiniMaxH3AudioEncoder(inputLength: inputLength)
-      encoder.maxConcurrency = .limit(4)
-      var latents = Tensor<Float>(.CPU, .HWC(1, 2 * latentLength, 32))
-      for channel in 0..<audio.waveform.shape[0] {
-        guard !isCancelled.load(ordering: .acquiring) else { return nil }
-        var waveform = Tensor<Float>(
-          Array(repeating: 0, count: inputLength), .CPU, .NCHW(1, 1, 1, inputLength))
-        waveform[0..<1, 0..<1, 0..<1, 0..<sampleCount] = audio.waveform[
-          channel..<(channel + 1), 0..<sampleCount
-        ].copied().reshaped(.NCHW(1, 1, 1, sampleCount))
-        let input = graph.variable(waveform.toGPU(0))
-        if channel == 0 {
-          encoder.compile(inputs: input)
-          graph.openStore(
-            filePath, flags: .readOnly,
-            externalStore: TensorData.externalStore(filePath: filePath)
-          ) { store in
-            try! store.read(
-              "audio_encoder", model: encoder, strict: true, codec: [.ezm7, .externalData])
-          }
-        }
-        let encoded = encoder(inputs: input)[0].as(of: Float.self).rawValue.toCPU()
-        guard !isCancelled.load(ordering: .acquiring) else { return nil }
-        // Native Ref2VA uses the posterior mean, with independent left/right channels.
-        for row in 0..<latentLength {
-          for feature in 0..<32 {
-            latents[0, channel * latentLength + row, feature] =
-              (encoded[0, row, feature] - mean[feature]) / std[feature]
-          }
-        }
-      }
-      if audio.waveform.shape[0] == 1 {
-        latents[0..<1, latentLength..<(2 * latentLength), 0..<32] =
-          latents[0..<1, 0..<latentLength, 0..<32].copied()
-      }
-      return [graph.variable(Tensor<FloatType>(from: latents).toGPU(0))]
+      return encodeMiniMaxH3Audio(
+        audio.waveform, encoderFilePath: audio.encoderFilePath, graph: graph, model: model,
+        videoFrames: videoFrames, framesPerSecond: framesPerSecond, cancellation: cancellation
+      ).map { [$0] }
     case .v1, .v2, .kandinsky21, .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .wurstchenStageC,
       .wurstchenStageB, .sd3, .pixart, .auraflow, .flux1, .sd3Large, .hunyuanVideo, .wan21_1_3b,
       .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage,
-      .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image, .mossImage, .cosmos2_5_2b,
+      .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image, .mossImage,
+      .cosmos2_5_2b,
       .cosmos2_5_2_9b, .ideogram4,
       .krea2,
       .ltx2, .ltx2_3,
       .seedvr2_3b, .seedvr2_7b:
       return nil
     }
+  }
+
+  /// Encodes one MiniMax H3 reference sound (a clip's soundtrack or an audio file) into its
+  /// normalized latents, left channel then right, for the fixed encoder's reference audio rows.
+  func encodeMiniMaxH3Audio(
+    _ waveform: Tensor<Float>, encoderFilePath: String?, graph: DynamicGraph, model: String,
+    videoFrames: Int, framesPerSecond: Int, cancellation: (@escaping () -> Void) -> Void
+  ) -> DynamicGraph.Tensor<FloatType>? {
+    guard waveform.shape[0] == 1 || waveform.shape[0] == 2 else { return nil }
+    guard let filePath = encoderFilePath else { return nil }
+    let scaling = ModelZoo.latentsScalingForModel(model)
+    guard let mean = scaling.audioMean, let std = scaling.audioStd,
+      mean.count == 32, std.count == 32, std.allSatisfy({ $0 > 0 })
+    else { return nil }
+    let isCancelled = ManagedAtomic(false)
+    cancellation { isCancelled.store(true, ordering: .releasing) }
+    // A reference is cut to the generated video's length, as MiniMax's server decodes it
+    // (`max_duration_seconds` in sglang's reference_encoding.py).
+    let sampleCount = min(
+      waveform.shape[1],
+      max(1, videoFrames * ModelZoo.audioSampleRateForModel(model) / max(framesPerSecond, 1)))
+    let inputLength = (sampleCount + 799) / 800 * 800
+    let latentLength = inputLength / 800
+    let encoder = MiniMaxH3AudioEncoder(inputLength: inputLength)
+    encoder.maxConcurrency = .limit(4)
+    var latents = Tensor<Float>(.CPU, .HWC(1, 2 * latentLength, 32))
+    for channel in 0..<waveform.shape[0] {
+      guard !isCancelled.load(ordering: .acquiring) else { return nil }
+      var padded = Tensor<Float>(
+        Array(repeating: 0, count: inputLength), .CPU, .NCHW(1, 1, 1, inputLength))
+      padded[0..<1, 0..<1, 0..<1, 0..<sampleCount] = waveform[
+        channel..<(channel + 1), 0..<sampleCount
+      ].copied().reshaped(.NCHW(1, 1, 1, sampleCount))
+      let input = graph.variable(padded.toGPU(0))
+      if channel == 0 {
+        encoder.compile(inputs: input)
+        graph.openStore(
+          filePath, flags: .readOnly,
+          externalStore: TensorData.externalStore(filePath: filePath)
+        ) { store in
+          try! store.read(
+            "audio_encoder", model: encoder, strict: true, codec: [.ezm7, .externalData])
+        }
+      }
+      let encoded = encoder(inputs: input)[0].as(of: Float.self).rawValue.toCPU()
+      guard !isCancelled.load(ordering: .acquiring) else { return nil }
+      // Native Ref2VA uses the posterior mean, with independent left/right channels.
+      for row in 0..<latentLength {
+        for feature in 0..<32 {
+          latents[0, channel * latentLength + row, feature] =
+            (encoded[0, row, feature] - mean[feature]) / std[feature]
+        }
+      }
+    }
+    if waveform.shape[0] == 1 {
+      latents[0..<1, latentLength..<(2 * latentLength), 0..<32] =
+        latents[0..<1, 0..<latentLength, 0..<32].copied()
+    }
+    return graph.variable(Tensor<FloatType>(from: latents).toGPU(0))
   }
 }

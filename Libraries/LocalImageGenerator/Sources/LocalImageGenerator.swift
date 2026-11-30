@@ -1532,7 +1532,30 @@ extension LocalImageGenerator {
     generate(
       trace: trace, image: image, scaleFactor: scaleFactor, mask: mask, hints: hints,
       text: text, negativeText: negativeText, configuration: configuration,
-      fileMapping: fileMapping, keywords: keywords, audioContext: nil,
+      fileMapping: fileMapping, keywords: keywords, audioContext: nil, references: nil,
+      cancellation: cancellation, feedback: feedback)
+  }
+
+  /// `generate` for a MiniMax H3 Ref2VA run whose references go in the order `references`
+  /// gives (`MiniMaxH3References`): more clips, each clip's soundtrack and several audio files.
+  /// It refuses an `.audio` hint alongside them (an audio file is one of the references), a mask,
+  /// any other model, and references that don't match the canvas and pictures. Nil runs as
+  /// `generate` without them.
+  public func generate(
+    trace: ImageGeneratorTrace,
+    image: Tensor<FloatType>?, scaleFactor: Int, mask: Tensor<UInt8>?,
+    hints: [(ControlHintType, [(AnyTensor, Float)])],
+    text: String, negativeText: String, configuration: GenerationConfiguration,
+    fileMapping: [String: String], keywords: [String], references: MiniMaxH3References?,
+    cancellation: (@escaping () -> Void) -> Void,
+    feedback:
+      @escaping (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?) ->
+      Bool
+  ) -> ([Tensor<FloatType>]?, [Tensor<Float>]?, Int) {
+    generate(
+      trace: trace, image: image, scaleFactor: scaleFactor, mask: mask, hints: hints,
+      text: text, negativeText: negativeText, configuration: configuration,
+      fileMapping: fileMapping, keywords: keywords, audioContext: nil, references: references,
       cancellation: cancellation, feedback: feedback)
   }
 
@@ -1544,7 +1567,7 @@ extension LocalImageGenerator {
     hints: [(ControlHintType, [(AnyTensor, Float)])],
     text: String, negativeText: String, configuration: GenerationConfiguration,
     fileMapping: [String: String], keywords: [String],
-    audioContext: AudioConditioningContext?,
+    audioContext: AudioConditioningContext?, references: MiniMaxH3References? = nil,
     cancellation: (@escaping () -> Void) -> Void,
     feedback:
       @escaping (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?) -> Bool
@@ -1639,6 +1662,34 @@ extension LocalImageGenerator {
           waveform: waveform, encoderFilePath: encoderFilePath,
           videoFrames: Int(configuration.numFrames))
       }
+    // H3 Ref2VA references in request order: with sound they start from full noise, as an audio
+    // file does below; without, they go the way a clip on the canvas does.
+    if let references {
+      guard modelVersion == .minimaxH3,
+        ImageGeneratorUtils.modifierForModel(
+          file, LoRAs: configuration.loras.compactMap { $0.file }) == .ref2va,
+        audioHint.isEmpty, audioContext == nil, mask == nil,
+        let plan = MiniMaxH3ReferencePlan(
+          references, canvas: image, pictureCount: shuffles.filter { $0.1 > 0 }.count,
+          audioEncoderFilePath: ModelZoo.audioEncoderForModel(file).map {
+            fileMapping[$0] ?? ModelZoo.filePathForModelDownloaded($0)
+          })
+      else { return (nil, nil, 1) }
+      if let image, !plan.hasSound {
+        return generateImageOnly(
+          image, scaleFactor: scaleFactor, depth: depth, hints: hints, custom: custom,
+          shuffles: shuffles, poses: poses, text: text,
+          negativeText: negativeText, configuration: configuration,
+          denoiserParameterization: denoiserParameterization, sampling: sampling,
+          references: plan, cancellation: cancellation, feedback: feedback)
+      }
+      return generateTextOnly(
+        image, scaleFactor: scaleFactor, depth: depth, hints: hints, custom: custom,
+        shuffles: shuffles, poses: poses, text: text, negativeText: negativeText,
+        configuration: configuration,
+        denoiserParameterization: denoiserParameterization, sampling: sampling,
+        references: plan, cancellation: cancellation, feedback: feedback)
+    }
     // Audio-conditioned LongCat and H3 Ref2VA treat images as references and start from full noise.
     if let audioContext {
       return generateTextOnly(
@@ -2029,7 +2080,8 @@ extension LocalImageGenerator {
     graph: DynamicGraph, modelVersion: ModelVersion, textEncoderVersion: TextEncoderVersion?,
     modifier: SamplerModifier, paddedTextEncodingLength: Int, text: String, negativeText: String,
     negativePromptForImagePrior: Bool, potentials: [String], T5TextEncoder: Bool, clipL: String?,
-    openClipG: String?, t5: String?, images: Int, audios: Int = 0, videoFrames: Int = 0
+    openClipG: String?, t5: String?, images: Int, audios: Int = 0, videoFrames: Int = 0,
+    references: [MiniMaxH3ReferenceBlock.Kind]? = nil, clipSamples: [Int] = []
   ) -> (
     //  return:
     //  tokensTensors, positionTensors, embedMask, injectedEmbeddings, unconditionalAttentionWeights,
@@ -2167,11 +2219,14 @@ extension LocalImageGenerator {
         paddingToken: nil, addSpecialTokens: false, conditionalLength: 5120, modifier: .qwen3,
         potentials: potentials, startLength: 0, endLength: 0, maxLength: 0, paddingLength: 0)
     case .minimaxH3:
-      // Ref2VA labels its references (`MiniMaxH3ReferenceBlock.labels`): the canvas's clip, which
-      // Qwen sees as `videoFrames` frames, then the pictures, then the audio file. FL2VA labels its
-      // keyframe pictures the same way.
+      // Ref2VA labels its references (`MiniMaxH3ReferenceBlock.labels`): in request order when
+      // they have one (`references`, each clip seen as `clipSamples` frames), else the canvas's
+      // clip, which Qwen sees as `videoFrames` frames, then the pictures, then the audio file.
+      // FL2VA labels its keyframe pictures the same way.
       let prefix: String
-      if modifier == .ref2va {
+      if modifier == .ref2va, let references {
+        prefix = MiniMaxH3ReferenceBlock.labels(references, clipSamples: clipSamples)
+      } else if modifier == .ref2va {
         prefix = MiniMaxH3ReferenceBlock.labels(
           (videoFrames > 0 ? [.clip(sound: false)] : [])
             + Array(repeating: .picture, count: images) + Array(repeating: .audio, count: audios),
@@ -3940,7 +3995,7 @@ extension LocalImageGenerator {
     image: DynamicGraph.Tensor<FloatType>?, depth: DynamicGraph.Tensor<FloatType>?,
     custom: DynamicGraph.Tensor<FloatType>?, shuffles: [(Tensor<FloatType>, Float)],
     modifier: SamplerModifier, version: ModelVersion, firstStage: FirstStage<FloatType>,
-    usesFlashAttention: Bool
+    usesFlashAttention: Bool, orderedImages: [DynamicGraph.Tensor<FloatType>]? = nil
   ) -> (DynamicGraph.Tensor<FloatType>?, [DynamicGraph.Tensor<FloatType>]) {
     switch modifier {
     case .depth:
@@ -4135,9 +4190,13 @@ extension LocalImageGenerator {
         return (nil, referenceEncoded)
       }
     case .fl2va, .ref2va:
+      // `orderedImages`: an H3 Ref2VA run's pictures and clips in request order.
       var images = image.map { [$0] } ?? []
       images += shuffles.map {
         graph.variable($0.0.toGPU(0))
+      }
+      if let orderedImages {
+        images = orderedImages
       }
       let encoded = images.map { image in
         let shape = image.shape
@@ -4485,7 +4544,7 @@ extension LocalImageGenerator {
     denoiserParameterization: Denoiser.Parameterization, sampling: Sampling,
     audio: AudioConditioningContext? = nil,
     colorCalibrationReference: Tensor<FloatType>? = nil,
-    colorCalibrationMask: Tensor<UInt8>? = nil,
+    colorCalibrationMask: Tensor<UInt8>? = nil, references: MiniMaxH3ReferencePlan? = nil,
     cancellation: (@escaping () -> Void) -> Void,
     feedback:
       @escaping (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?)
@@ -4526,6 +4585,9 @@ extension LocalImageGenerator {
       videoContinuationFrames = nil
     }
     let colorCalibrationReference = colorCalibrationReference ?? image
+    // What each of an H3 Ref2VA run's references is, in request order, for the fixed encoder's
+    // layout (`MiniMaxH3ReferencePlan`); nil: the canvas, the pictures, then the audio file.
+    let referenceOrder = references?.kinds
     let textEncoderVersion = ModelZoo.textEncoderVersionForModel(file)
     // generateTextOnly cannot handle I2v model.
     guard modelVersion != .svdI2v else {
@@ -4829,7 +4891,8 @@ extension LocalImageGenerator {
       conditioning: conditioning, parameterization: denoiserParameterization,
       tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
       cfgZeroStar: cfgZeroStar, isBF16: isBF16, weightsCache: weightsCache,
-      scheduler: scheduler, selfRefine: selfRefine, of: FloatType.self)
+      scheduler: scheduler, selfRefine: selfRefine, of: FloatType.self
+    ).ordering(referenceOrder)
     let initTimestep = sampler.timestep(for: hiresFixStrength, sampling: sampling)
     let hiresFixEnabled =
       configuration.hiresFix && initTimestep.startStep > 0 && configuration.hiresFixStartWidth > 0
@@ -5021,6 +5084,15 @@ extension LocalImageGenerator {
     let referenceClipSamples =
       modifier == .ref2va && (image?.shape[0] ?? 1) >= 22
       ? ((image?.shape[0] ?? 1) - 1) / referenceClipStride + 1 : 0
+    // With ordered references, each clip in request order: how many of its frames Qwen sees.
+    let clipSamples =
+      references?.items.compactMap { item -> Int? in
+        switch item {
+        case .canvasClip: return referenceClipSamples
+        case .clip(let clip, _): return (clip.shape[0] - 1) / referenceClipStride + 1
+        case .canvasPicture, .picture, .audio: return nil
+        }
+      } ?? []
     let (
       tokensTensors, positionTensors, embedMask, injectedEmbeddings, unconditionalAttentionWeights,
       attentionWeights, hasNonOneWeights, tokenLengthUncond, tokenLengthCond, lengthsOfUncond,
@@ -5035,7 +5107,8 @@ extension LocalImageGenerator {
       openClipG: configuration.separateOpenClipG ? (configuration.openClipGText ?? "") : nil,
       t5: configuration.separateT5 ? (configuration.t5Text ?? "") : nil,
       images: (image == nil || referenceClipSamples > 0 ? 0 : 1) + shuffles.count,
-      audios: audio == nil ? 0 : 1, videoFrames: referenceClipSamples
+      audios: audio == nil ? 0 : 1, videoFrames: referenceClipSamples,
+      references: referenceOrder, clipSamples: clipSamples
     )
     return graph.withNoGrad {
       let injectedTextEmbeddings = generateInjectedTextEmbeddings(
@@ -5065,25 +5138,49 @@ extension LocalImageGenerator {
       if modifier == .kontext || modifier == .kontextKv || modifier == .qwenimageEditPlus
         || modifier == .qwenimageEdit2511 || modifier == .fl2va || modifier == .ref2va
       {
-        var canvasImages = image.map { [$0] } ?? []
-        if referenceClipSamples > 0, let image = image {
-          // The reference clip's sampled frames, in pairs as the prompt labels them.
-          let shape = image.shape
-          canvasImages = stride(from: 0, to: referenceClipSamples, by: 2).map { sample in
-            let first = image[
+        // A reference clip's sampled frames, in pairs as the prompt labels them.
+        func clipPairs(_ clip: DynamicGraph.Tensor<FloatType>, samples: Int) -> [DynamicGraph
+          .Tensor<FloatType>]
+        {
+          let shape = clip.shape
+          return stride(from: 0, to: samples, by: 2).map { sample in
+            let first = clip[
               (sample * referenceClipStride)..<(sample * referenceClipStride + 1), 0..<shape[1],
               0..<shape[2], 0..<3
             ].copied()
-            guard sample + 1 < referenceClipSamples else { return first }
+            guard sample + 1 < samples else { return first }
             return Functional.concat(
               axis: 0, first,
-              image[
+              clip[
                 ((sample + 1) * referenceClipStride)..<((sample + 1) * referenceClipStride + 1),
                 0..<shape[1], 0..<shape[2], 0..<3
               ].copied())
           }
         }
-        textImages = canvasImages + shuffles.map { graph.variable($0.0) }
+        if let references {
+          // Qwen sees the references in request order, as the prompt labels them.
+          var clips = clipSamples.makeIterator()
+          textImages = references.items.flatMap { item -> [DynamicGraph.Tensor<FloatType>] in
+            switch item {
+            case .canvasPicture:
+              return image.map { [$0] } ?? []
+            case .canvasClip:
+              return image.map { clipPairs($0, samples: clips.next() ?? 0) } ?? []
+            case .picture(let index):
+              return [graph.variable(shuffles[index].0)]
+            case .clip(let clip, _):
+              return clipPairs(graph.variable(clip.toGPU(0)), samples: clips.next() ?? 0)
+            case .audio:
+              return []
+            }
+          }
+        } else {
+          var canvasImages = image.map { [$0] } ?? []
+          if referenceClipSamples > 0, let image = image {
+            canvasImages = clipPairs(image, samples: referenceClipSamples)
+          }
+          textImages = canvasImages + shuffles.map { graph.variable($0.0) }
+        }
       } else {
         textImages = image.map { [$0] } ?? []
       }
@@ -5352,12 +5449,25 @@ extension LocalImageGenerator {
           widthScale: Float(firstPassStartHeight * firstPassScaleFactor) / Float(customHeight),
           heightScale: Float(firstPassStartWidth * firstPassScaleFactor) / Float(customWidth))($0)
       }
+      // With ordered references the autoencoder takes the pictures and clips in request order.
+      func orderedImages(canvas: DynamicGraph.Tensor<FloatType>?) -> [DynamicGraph.Tensor<
+        FloatType
+      >]? {
+        references?.items.compactMap { item -> DynamicGraph.Tensor<FloatType>? in
+          switch item {
+          case .canvasPicture, .canvasClip: return canvas
+          case .picture(let index): return graph.variable(shuffles[index].0.toGPU(0))
+          case .clip(let clip, _): return graph.variable(clip.toGPU(0))
+          case .audio: return nil
+          }
+        }
+      }
       var firstPassImageCond = encodeImageCond(
         startHeight: firstPassStartHeight, startWidth: firstPassStartWidth, graph: graph,
         image: firstPassImage, depth: firstPassDepthImage,
         custom: firstPassCustomImage,
         shuffles: shuffles, modifier: modifier, version: modelVersion, firstStage: firstStage,
-        usesFlashAttention: isMFAEnabled)
+        usesFlashAttention: isMFAEnabled, orderedImages: orderedImages(canvas: firstPassImage))
       if modelVersion == .longcatVideoAvatar1_5,
         let videoContinuationFrames,
         let refLatent = firstPassImageCond.1.first
@@ -5383,12 +5493,30 @@ extension LocalImageGenerator {
           ].copied())
         firstPassImageCond.1[0] = Functional.concat(axis: 0, refLatent, continuationLatents)
       }
-      guard
-        let encodedAudioCond = encodeAudioCond(
-          audio, graph: graph, model: file, videoFrames: Int(configuration.numFrames),
-          framesPerSecond: max(Int(ModelZoo.framesPerSecondForModel(file).rounded()), 1),
-          cancellation: cancellation)
-      else { return (nil, nil, 1) }
+      let encodedAudioCond: [DynamicGraph.Tensor<FloatType>]
+      if let references {
+        // Each clip's soundtrack in use and each audio file, in request order.
+        var encoded = [DynamicGraph.Tensor<FloatType>]()
+        for waveform in references.items.compactMap(\.sound) {
+          guard
+            let audio = encodeMiniMaxH3Audio(
+              waveform, encoderFilePath: references.audioEncoderFilePath, graph: graph,
+              model: file, videoFrames: Int(configuration.numFrames),
+              framesPerSecond: max(Int(ModelZoo.framesPerSecondForModel(file).rounded()), 1),
+              cancellation: cancellation)
+          else { return (nil, nil, 1) }
+          encoded.append(audio)
+        }
+        encodedAudioCond = encoded
+      } else {
+        guard
+          let encoded = encodeAudioCond(
+            audio, graph: graph, model: file, videoFrames: Int(configuration.numFrames),
+            framesPerSecond: max(Int(ModelZoo.framesPerSecondForModel(file).rounded()), 1),
+            cancellation: cancellation)
+        else { return (nil, nil, 1) }
+        encodedAudioCond = encoded
+      }
 
       let injectedControls = generateInjectedControls(
         graph: graph, batchSize: batchSize.0, startHeight: firstPassStartHeight,
@@ -5772,7 +5900,7 @@ extension LocalImageGenerator {
         image: image, depth: secondPassDepthImage, custom: secondPassCustomImage,
         shuffles: shuffles,
         modifier: modifier, version: modelVersion, firstStage: firstStage,
-        usesFlashAttention: isMFAEnabled)
+        usesFlashAttention: isMFAEnabled, orderedImages: orderedImages(canvas: image))
       let (
         canInjectControls, canInjectT2IAdapters, canInjectAttentionKVs, _, injectIPAdapterLengths,
         canInjectedControls
@@ -5839,7 +5967,8 @@ extension LocalImageGenerator {
         conditioning: conditioning, parameterization: denoiserParameterization,
         tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
         cfgZeroStar: cfgZeroStar, isBF16: isBF16, weightsCache: weightsCache,
-        scheduler: scheduler, of: FloatType.self)
+        scheduler: scheduler, of: FloatType.self
+      ).ordering(referenceOrder)
       let startStep: (integral: Int, fractional: Float)
       let xEnc: DynamicGraph.Tensor<FloatType>
       let secondPassTextGuidance: Float
@@ -6064,7 +6193,7 @@ extension LocalImageGenerator {
     text: String,
     negativeText: String, configuration: GenerationConfiguration,
     denoiserParameterization: Denoiser.Parameterization, sampling: Sampling,
-    colorCalibrationMask: Tensor<UInt8>? = nil,
+    colorCalibrationMask: Tensor<UInt8>? = nil, references: MiniMaxH3ReferencePlan? = nil,
     cancellation: (@escaping () -> Void) -> Void,
     feedback:
       @escaping (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?) ->
@@ -6383,9 +6512,11 @@ extension LocalImageGenerator {
         text: text, negativeText: negativeText, configuration: configuration,
         denoiserParameterization: denoiserParameterization, sampling: sampling,
         colorCalibrationReference: colorCalibrationReference,
-        colorCalibrationMask: colorCalibrationMask,
+        colorCalibrationMask: colorCalibrationMask, references: references,
         cancellation: cancellation, feedback: feedback)
     }
+    // Ordered references are only laid out from full noise, where a reference clip runs.
+    guard references == nil else { return (nil, nil, 1) }
     let batchSize =
       ImageGeneratorUtils.isVideoModel(modelVersion) || modelVersion == .seedvr2_3b
         || modelVersion == .seedvr2_7b || modelVersion == .minimaxH3Image
