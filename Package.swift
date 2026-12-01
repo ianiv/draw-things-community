@@ -16,7 +16,7 @@ let package = Package(
     ),
     .package(
       url: "https://github.com/ianiv/s4nnc.git",
-      revision: "c3e4cc27f5be95108a8990e25ca9a7e52914a269"),
+      revision: "60923cad017b6649f730de6c953be3f70922bb5e"),
     .package(
       url: "https://github.com/liuliu/dflat.git",
       revision: "73925e51e4f44add842177a229f9990cb13711ff"),
