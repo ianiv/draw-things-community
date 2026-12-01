@@ -470,6 +470,368 @@ final class ResumableDownloaderTests: XCTestCase {
     XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
   }
 
+  /// A Hub-like pair: `origin` redirects every request to `cdn` with a fresh `sig=N` query, and
+  /// `cdn` (another host name for this machine) serves the payload.
+  private func makeRedirectingServers(payload: Data, chunkDelay: TimeInterval = 0) throws -> (
+    origin: LocalRangeServer, cdn: LocalRangeServer
+  ) {
+    let cdn = try LocalRangeServer(payload: payload, chunkDelay: chunkDelay, host: "localhost")
+    let origin = try LocalRangeServer(payload: Data([0]), chunkDelay: 0, redirectTo: cdn.url)
+    origin.redirectQuery = { "sig=\($0)" }
+    return (origin, cdn)
+  }
+
+  func testRangesGoStraightToTheRedirectTarget() throws {
+    let payload = makePayload(size: 6 * 1024 * 1024)
+    let (origin, cdn) = try makeRedirectingServers(payload: payload)
+    defer {
+      cdn.stop()
+      origin.stop()
+    }
+    let destination = temporaryDirectory.appendingPathComponent("resolved-once.bin")
+    let downloader = ResumableDownloader(
+      remoteUrl: origin.url, localUrl: destination,
+      sha256: Data(SHA256.hash(data: payload)).hexString,
+      headers: ["Authorization": "Bearer test-token", "X-Test": "1"])
+    XCTAssertNil(try download(downloader))
+    XCTAssertEqual(try Data(contentsOf: destination), payload)
+
+    // The origin answers the probe and nothing else.
+    let originRequests = origin.recordedRequests()
+    XCTAssertEqual(originRequests.map(\.method), ["HEAD"])
+    XCTAssertEqual(originRequests.first?.headers["authorization"], "Bearer test-token")
+    // Every range goes to the CDN, at the URL the probe was redirected to, with no token.
+    let cdnGets = cdn.recordedRequests().filter { $0.method == "GET" }
+    XCTAssertEqual(cdnGets.count, 6)
+    for request in cdn.recordedRequests() {
+      XCTAssertNil(request.headers["authorization"], request.method)
+      XCTAssertEqual(request.headers["x-test"], "1", request.method)
+      XCTAssertTrue(request.target.hasSuffix("?sig=1"), request.target)
+    }
+    XCTAssertFalse(
+      FileManager.default.fileExists(atPath: destination.appendingPathExtension("partial.map").path)
+    )
+  }
+
+  func testRefusedRangeIsRetriedAfterResolvingAgain() throws {
+    let payload = makePayload(size: 6 * 1024 * 1024)
+    let (origin, cdn) = try makeRedirectingServers(payload: payload)
+    defer {
+      cdn.stop()
+      origin.stop()
+    }
+    cdn.rangeRequestsBeforeInjection = 2
+    cdn.rangeStatusesToInject = [(403, [])]
+    let destination = temporaryDirectory.appendingPathComponent("re-resolved.bin")
+    let downloader = ResumableDownloader(
+      remoteUrl: origin.url, localUrl: destination,
+      sha256: Data(SHA256.hash(data: payload)).hexString,
+      headers: ["Authorization": "Bearer test-token"])
+    let statistics = SegmentedDownloadStatistics()
+    downloader.statistics = statistics
+    XCTAssertNil(try download(downloader))
+    XCTAssertEqual(try Data(contentsOf: destination), payload)
+
+    XCTAssertEqual(origin.recordedRequests().map(\.method), ["HEAD", "HEAD"])
+    XCTAssertEqual(statistics.counts.resolves, 1)
+    let cdnRequests = cdn.recordedRequests()
+    XCTAssertTrue(cdnRequests.contains { $0.method == "GET" && $0.target.hasSuffix("?sig=2") })
+    XCTAssertTrue(cdnRequests.allSatisfy { $0.headers["authorization"] == nil })
+  }
+
+  func testRangeRefusedAfterResolvingAgainFails() throws {
+    let payload = makePayload(size: 6 * 1024 * 1024)
+    let (origin, cdn) = try makeRedirectingServers(payload: payload)
+    defer {
+      cdn.stop()
+      origin.stop()
+    }
+    cdn.rangeStatusesToInject = Array(repeating: (403, []), count: 1000)
+    let destination = temporaryDirectory.appendingPathComponent("refused.bin")
+    let downloader = ResumableDownloader(
+      remoteUrl: origin.url, localUrl: destination, sha256: nil)
+    let error = try download(downloader)
+    guard case .server(403)? = error as? ResumableDownloader.DownloadError else {
+      return XCTFail("expected a 403 error, got \(String(describing: error))")
+    }
+    XCTAssertEqual(origin.recordedRequests().map(\.method), ["HEAD", "HEAD"])
+    XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+  }
+
+  func testFileChangedWhenResolvingAgainFails() throws {
+    let payload = makePayload(size: 6 * 1024 * 1024)
+    let (origin, cdn) = try makeRedirectingServers(payload: payload)
+    defer {
+      cdn.stop()
+      origin.stop()
+    }
+    cdn.rangeRequestsBeforeInjection = 1
+    cdn.rangeStatusesToInject = [(403, [])]
+    cdn.changesETagAfterInjectedStatus = true
+    let destination = temporaryDirectory.appendingPathComponent("changed.bin")
+    let downloader = ResumableDownloader(
+      remoteUrl: origin.url, localUrl: destination,
+      sha256: Data(SHA256.hash(data: payload)).hexString)
+    let error = try download(downloader)
+    guard case .unexpected? = error as? ResumableDownloader.DownloadError else {
+      return XCTFail("expected .unexpected, got \(String(describing: error))")
+    }
+    XCTAssertEqual(origin.recordedRequests().map(\.method), ["HEAD", "HEAD"])
+    XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+  }
+
+  func testRedirectRateLimitDelaysTheNextResolve() throws {
+    let payload = makePayload(size: 6 * 1024 * 1024)
+    let (origin, cdn) = try makeRedirectingServers(payload: payload)
+    defer {
+      cdn.stop()
+      origin.stop()
+    }
+    origin.redirectHeaders = ["RateLimit: \"resolvers\";r=0;t=1"]
+    cdn.rangeStatusesToInject = [(403, [])]
+    let destination = temporaryDirectory.appendingPathComponent("resolver-limit.bin")
+    let downloader = ResumableDownloader(
+      remoteUrl: origin.url, localUrl: destination,
+      sha256: Data(SHA256.hash(data: payload)).hexString)
+    let started = Date()
+    XCTAssertNil(try download(downloader))
+    XCTAssertEqual(try Data(contentsOf: destination), payload)
+    XCTAssertEqual(origin.recordedRequests().count, 2)
+    XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.9)
+  }
+
+  func testRetryAfterPausesEveryLane() throws {
+    let payload = makePayload(size: 24 * 1024 * 1024)
+    let server = try LocalRangeServer(payload: payload, chunkDelay: 0.003)
+    defer {
+      server.stop()
+    }
+    server.rangeRequestsBeforeInjection = 8
+    server.rangeStatusesToInject = [(429, ["Retry-After: 1"])]
+    let destination = temporaryDirectory.appendingPathComponent("retry-after.bin")
+    let downloader = ResumableDownloader(
+      remoteUrl: server.url, localUrl: destination,
+      sha256: Data(SHA256.hash(data: payload)).hexString)
+    XCTAssertNil(try download(downloader))
+    XCTAssertEqual(try Data(contentsOf: destination), payload)
+
+    let throttled = try XCTUnwrap(server.injectedStatusTimes().first)
+    let requestTimes = server.rangeRequestTimes().map { $0.timeIntervalSince(throttled) }
+    // Requests already on their way when the 429 went out may land just after it; after that
+    // no lane asks for anything until Retry-After has passed.
+    XCTAssertEqual(requestTimes.filter { $0 > 0.15 && $0 < 0.9 }, [])
+    // …and they start again once it has, not after the 2 s default backoff.
+    XCTAssertFalse(requestTimes.filter { $0 >= 0.9 && $0 < 1.8 }.isEmpty)
+  }
+
+  func testLanesUseSeparateSessions() throws {
+    let payload = makePayload(size: 24 * 1024 * 1024)
+    let server = try LocalRangeServer(payload: payload, chunkDelay: 0.003)
+    defer {
+      server.stop()
+    }
+    let destination = temporaryDirectory.appendingPathComponent("lanes.bin")
+    let downloader = ResumableDownloader(
+      remoteUrl: server.url, localUrl: destination,
+      sha256: Data(SHA256.hash(data: payload)).hexString)
+    let statistics = SegmentedDownloadStatistics()
+    downloader.statistics = statistics
+    XCTAssertNil(try download(downloader))
+    XCTAssertEqual(try Data(contentsOf: destination), payload)
+
+    let counts = statistics.counts
+    XCTAssertEqual(counts.sessionsCreated, 8)
+    XCTAssertEqual(counts.lanesUsed, Set(0..<8))
+    // Each session numbers its tasks from the start, so lanes' tasks share identifiers: the
+    // download only comes out right because tasks are keyed by object.
+    XCTAssertGreaterThan(counts.taskIdentifierCollisions, 0)
+    XCTAssertGreaterThan(server.maxConcurrentRangeRequests, 1)
+  }
+
+  func testSlowLaneIsRecycled() throws {
+    let payload = makePayload(size: 48 * 1024 * 1024)
+    let server = try LocalRangeServer(payload: payload, chunkDelay: 0.01)
+    defer {
+      server.stop()
+    }
+    server.slowRangeRequestsToInject = 1
+    server.slowChunkDelay = 0.5
+    let destination = temporaryDirectory.appendingPathComponent("slow-lane.bin")
+    let downloader = ResumableDownloader(
+      remoteUrl: server.url, localUrl: destination,
+      sha256: Data(SHA256.hash(data: payload)).hexString)
+    downloader.tuning.watchdogInterval = 0.2
+    downloader.tuning.slowBlockMinimumAge = 0.4
+    downloader.tuning.laneRecycleInterval = 10
+    let statistics = SegmentedDownloadStatistics()
+    downloader.statistics = statistics
+    let started = Date()
+    XCTAssertNil(try download(downloader))
+    XCTAssertEqual(try Data(contentsOf: destination), payload)
+
+    // The slowed block would take 8 s at its pace; it finished on a fresh session instead.
+    XCTAssertLessThan(Date().timeIntervalSince(started), 6)
+    XCTAssertGreaterThanOrEqual(statistics.counts.laneRecycles, 1)
+    XCTAssertGreaterThan(statistics.counts.sessionsCreated, 8)
+    let slowed = try XCTUnwrap(server.slowedStartOffsets().first)
+    XCTAssertGreaterThanOrEqual(server.rangeRequestCount(forStartOffset: slowed), 2)
+  }
+
+  func testEvenlySlowLanesAreNotRecycled() throws {
+    let payload = makePayload(size: 8 * 1024 * 1024)
+    let server = try LocalRangeServer(payload: payload, chunkDelay: 0.05)
+    defer {
+      server.stop()
+    }
+    let destination = temporaryDirectory.appendingPathComponent("slow-link.bin")
+    let downloader = ResumableDownloader(
+      remoteUrl: server.url, localUrl: destination,
+      sha256: Data(SHA256.hash(data: payload)).hexString)
+    downloader.tuning.watchdogInterval = 0.2
+    downloader.tuning.slowBlockMinimumAge = 0.3
+    let statistics = SegmentedDownloadStatistics()
+    downloader.statistics = statistics
+    XCTAssertNil(try download(downloader))
+    XCTAssertEqual(try Data(contentsOf: destination), payload)
+    XCTAssertEqual(statistics.counts.laneRecycles, 0)
+    XCTAssertEqual(statistics.counts.sessionsCreated, 8)
+  }
+
+  func testExistingManifestKeepsItsBlockSize() throws {
+    let payload = makePayload(size: 6 * 1024 * 1024)
+    let server = try LocalRangeServer(payload: payload, chunkDelay: 0)
+    defer {
+      server.stop()
+    }
+    let destination = temporaryDirectory.appendingPathComponent("old-manifest.bin")
+    let oldBlockSize = 2 * 1024 * 1024
+    XCTAssertNotEqual(
+      SegmentedResumableDownloaderBackend.defaultBlockSize(for: Int64(payload.count)),
+      Int64(oldBlockSize))
+    // A download left by an older build: first block done, its own block size.
+    var partial = Data(count: payload.count)
+    partial.replaceSubrange(0..<oldBlockSize, with: payload.prefix(oldBlockSize))
+    try partial.write(to: destination.appendingPathExtension("partial"))
+    let manifest = SegmentedDownloadManifest(
+      version: SegmentedDownloadManifest.currentVersion,
+      remoteURL: server.url.absoluteString,
+      expectedLength: Int64(payload.count),
+      blockSize: oldBlockSize,
+      etag: "\"resumable-downloader-test\"",
+      lastModified: "Sun, 29 Mar 2026 00:00:00 GMT",
+      completedBlocks: [true, false, false],
+      blockDigests: [Data(SHA256.hash(data: payload.prefix(oldBlockSize))), nil, nil])
+    let encoder = PropertyListEncoder()
+    encoder.outputFormat = .binary
+    try encoder.encode(manifest).write(to: destination.appendingPathExtension("partial.map"))
+
+    let downloader = ResumableDownloader(
+      remoteUrl: server.url, localUrl: destination,
+      sha256: Data(SHA256.hash(data: payload)).hexString)
+    XCTAssertNil(try download(downloader))
+    XCTAssertEqual(try Data(contentsOf: destination), payload)
+    XCTAssertEqual(
+      server.allRangeRequests().sorted { $0.lowerBound < $1.lowerBound },
+      [
+        Int64(oldBlockSize)...Int64(2 * oldBlockSize - 1),
+        Int64(2 * oldBlockSize)...Int64(3 * oldBlockSize - 1),
+      ])
+  }
+
+  func testDefaultBlockSizes() {
+    let mebibyte: Int64 = 1024 * 1024
+    let gibibyte: Int64 = 1024 * mebibyte
+    XCTAssertEqual(
+      SegmentedResumableDownloaderBackend.defaultBlockSize(for: 64 * mebibyte), mebibyte)
+    XCTAssertEqual(
+      SegmentedResumableDownloaderBackend.defaultBlockSize(for: 512 * mebibyte), 2 * mebibyte)
+    XCTAssertEqual(
+      SegmentedResumableDownloaderBackend.defaultBlockSize(for: 2 * gibibyte), 16 * mebibyte)
+    XCTAssertEqual(
+      SegmentedResumableDownloaderBackend.defaultBlockSize(for: 40 * gibibyte), 32 * mebibyte)
+  }
+
+  func testSignedURLExpiry() throws {
+    let cloudFront = try XCTUnwrap(
+      URL(
+        string:
+          "https://us.aws.cdn.hf.co/xet-bridge-us/abc?X-Xet-Signed=1&Expires=1764518400&Policy=p&Signature=s&Key-Pair-Id=k"
+      ))
+    XCTAssertEqual(signedURLExpiry(cloudFront), Date(timeIntervalSince1970: 1_764_518_400))
+    let s3 = try XCTUnwrap(
+      URL(
+        string:
+          "https://cdn-lfs.hf.co/repos/a/b?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20261130T120000Z&X-Amz-Expires=3600&X-Amz-Signature=s"
+      ))
+    let signedAt = try XCTUnwrap(
+      ISO8601DateFormatter().date(from: "2026-11-30T12:00:00Z"))
+    XCTAssertEqual(signedURLExpiry(s3), signedAt.addingTimeInterval(3600))
+    for unsigned in [
+      "https://static.libnnc.org/model.ckpt",
+      "https://cdn.example/a?Expires=-5",
+      "https://cdn.example/a?Expires=inf",
+      "https://cdn.example/a?Expires=nan",
+      "https://cdn.example/a?Expires=1e400",
+      "https://cdn.example/a?Expires=99999999999999999999",
+      "https://cdn.example/a?X-Amz-Date=20261130T120000Z&X-Amz-Expires=-1",
+      "https://cdn.example/a?X-Amz-Date=garbage&X-Amz-Expires=60",
+    ] {
+      XCTAssertNil(signedURLExpiry(try XCTUnwrap(URL(string: unsigned))), unsigned)
+    }
+
+    let now = Date(timeIntervalSince1970: 1_796_050_800)
+    func refresh(_ lifetime: TimeInterval) -> TimeInterval? {
+      let url = URL(
+        string: "https://cdn.example/a?Expires=\(Int(now.timeIntervalSince1970 + lifetime))")!
+      return SegmentedResumableDownloaderBackend.refreshDate(
+        for: url, resolvedAt: now, leadTime: 300)?.timeIntervalSince(now)
+    }
+    XCTAssertEqual(refresh(3600), 3300)
+    XCTAssertEqual(refresh(120), 60)
+    XCTAssertNil(refresh(30))
+    XCTAssertNil(refresh(-600))
+  }
+
+  func testServerRequestedDelays() {
+    let now = Date(timeIntervalSince1970: 1_796_050_800)
+    XCTAssertEqual(retryAfterDelay("5", now: now), 5)
+    XCTAssertEqual(retryAfterDelay(" 30 ", now: now), 30)
+    XCTAssertEqual(retryAfterDelay("100000", now: now), 120)
+    XCTAssertEqual(retryAfterDelay("1e400", now: now), nil)
+    XCTAssertNil(retryAfterDelay("-1", now: now))
+    XCTAssertNil(retryAfterDelay("soon", now: now))
+    XCTAssertNil(retryAfterDelay("", now: now))
+    // 2026-11-30 15:00:00 GMT is `now`.
+    XCTAssertEqual(retryAfterDelay("Mon, 30 Nov 2026 15:00:45 GMT", now: now), 45)
+    XCTAssertEqual(retryAfterDelay("Mon, 30 Nov 2026 14:00:00 GMT", now: now), 0)
+    XCTAssertEqual(retryAfterDelay("Tue, 01 Dec 2026 15:00:00 GMT", now: now), 120)
+
+    XCTAssertEqual(rateLimitResetDelay("\"resolvers\";r=0;t=7"), 7)
+    XCTAssertEqual(rateLimitResetDelay("\"resolvers\";r=0;t=167"), 120)
+    XCTAssertNil(rateLimitResetDelay("\"resolvers\";r=2999;t=167"))
+    XCTAssertNil(rateLimitResetDelay("\"resolvers\";r=0;t=-3"))
+    XCTAssertEqual(rateLimitResetDelay("\"a\";r=4;t=9, \"b\";r=0;t=3"), 3)
+  }
+
+  func testCredentialsOnlyGoToTheirOwnHost() throws {
+    let original = try XCTUnwrap(URL(string: "https://huggingface.co/a/resolve/main/b"))
+    let headers = [
+      "Authorization": "Bearer t", "proxy-authorization": "x", "Cookie": "c", "X-Test": "1",
+    ]
+    XCTAssertEqual(
+      RedirectHeaderPolicy.headers(
+        headers, for: try XCTUnwrap(URL(string: "https://huggingface.co/c")), original: original),
+      headers)
+    XCTAssertEqual(
+      RedirectHeaderPolicy.headers(
+        headers, for: try XCTUnwrap(URL(string: "https://cdn-lfs.hf.co/c")), original: original),
+      ["X-Test": "1"])
+    XCTAssertEqual(
+      RedirectHeaderPolicy.headers(
+        headers, for: try XCTUnwrap(URL(string: "http://huggingface.co/c")), original: original),
+      ["X-Test": "1"])
+  }
+
   /// Runs `downloader` to the end and returns the error it reported, if any.
   private func download(_ downloader: ResumableDownloader) throws -> Error? {
     let completion = expectation(description: "download-finished")
@@ -504,14 +866,32 @@ private final class LocalRangeServer {
   private let queue = DispatchQueue(label: "LocalRangeServer", attributes: .concurrent)
   private let listener: NWListener
   private let stateLock = NSLock()
-  private let etag = "\"resumable-downloader-test\""
+  private var etag = "\"resumable-downloader-test\""
   private let lastModified = "Sun, 29 Mar 2026 00:00:00 GMT"
   private var transientRangeFailuresToInject: Int
   private var shortRangeResponsesToInject: Int
   private var retryableStatusResponsesToInject: Int
   private let redirectTo: URL?
   private let status: Int?
-  private var requests: [(method: String, headers: [String: String])] = []
+  private var requests: [(method: String, target: String, headers: [String: String])] = []
+  /// Appended to `redirectTo` as its query, given the number of the redirect (1, 2, …), as a
+  /// signing CDN's fresh signature would be.
+  var redirectQuery: ((Int) -> String)? = nil
+  /// Extra header lines on every redirect, for example `RateLimit: …`.
+  var redirectHeaders: [String] = []
+  private var redirectCount = 0
+  /// Statuses (with extra header lines) answered to ranged GETs in order, instead of the range,
+  /// once `rangeRequestsBeforeInjection` ranges have been served normally.
+  var rangeStatusesToInject: [(status: Int, headers: [String])] = []
+  var rangeRequestsBeforeInjection = 0
+  /// After the first injected status the file "changes": HEADs report another ETag.
+  var changesETagAfterInjectedStatus = false
+  private var injectedStatusDates: [Date] = []
+  private var rangeRequestDates: [Date] = []
+  /// The first ranged GETs this many are served at `slowChunkDelay` per 64 KiB.
+  var slowRangeRequestsToInject = 0
+  var slowChunkDelay: TimeInterval = 0
+  private var slowedOffsets: [Int64] = []
 
   private var rangeRequests: [ClosedRange<Int64>] = []
   private var transientFailureOffsets: [Int64] = []
@@ -556,7 +936,7 @@ private final class LocalRangeServer {
     listener.cancel()
   }
 
-  func recordedRequests() -> [(method: String, headers: [String: String])] {
+  func recordedRequests() -> [(method: String, target: String, headers: [String: String])] {
     stateLock.lock()
     defer {
       stateLock.unlock()
@@ -570,6 +950,38 @@ private final class LocalRangeServer {
       stateLock.unlock()
     }
     return rangeRequests.filter { $0.lowerBound == startOffset }.count
+  }
+
+  func injectedStatusTimes() -> [Date] {
+    stateLock.lock()
+    defer {
+      stateLock.unlock()
+    }
+    return injectedStatusDates
+  }
+
+  func rangeRequestTimes() -> [Date] {
+    stateLock.lock()
+    defer {
+      stateLock.unlock()
+    }
+    return rangeRequestDates
+  }
+
+  func slowedStartOffsets() -> [Int64] {
+    stateLock.lock()
+    defer {
+      stateLock.unlock()
+    }
+    return slowedOffsets
+  }
+
+  func allRangeRequests() -> [ClosedRange<Int64>] {
+    stateLock.lock()
+    defer {
+      stateLock.unlock()
+    }
+    return rangeRequests
   }
 
   func transientFailureStartOffsets() -> [Int64] {
@@ -639,6 +1051,7 @@ private final class LocalRangeServer {
     }
 
     let method = String(components[0])
+    let target = String(components[1])
     let headers = Dictionary(
       uniqueKeysWithValues: lines.dropFirst().compactMap { line -> (String, String)? in
         guard let separator = line.firstIndex(of: ":") else { return nil }
@@ -648,11 +1061,18 @@ private final class LocalRangeServer {
         return (key, value)
       })
     stateLock.lock()
-    requests.append((method, headers))
+    requests.append((method, target, headers))
+    redirectCount += 1
+    let redirectNumber = redirectCount
     stateLock.unlock()
     if let redirectTo {
+      var location = redirectTo.absoluteString
+      if let redirectQuery {
+        location += "?" + redirectQuery(redirectNumber)
+      }
+      let extraHeaders = redirectHeaders.map { $0 + "\r\n" }.joined()
       let response =
-        "HTTP/1.1 302 Found\r\nLocation: \(redirectTo.absoluteString)\r\nContent-Length: 0\r\n\r\n"
+        "HTTP/1.1 302 Found\r\nLocation: \(location)\r\n\(extraHeaders)Content-Length: 0\r\n\r\n"
       connection.send(
         content: Data(response.utf8),
         completion: .contentProcessed { _ in connection.cancel() })
@@ -671,6 +1091,30 @@ private final class LocalRangeServer {
     let hasRangeHeader = headers["range"] != nil
     let range = headers["range"].flatMap { parseRange($0, totalLength: payload.count) } ?? fullRange
     let isRangeResponse = hasRangeHeader && range != fullRange
+    if isRangeResponse {
+      stateLock.lock()
+      rangeRequestDates.append(Date())
+      var injected: (status: Int, headers: [String])? = nil
+      if rangeRequestsBeforeInjection > 0 {
+        rangeRequestsBeforeInjection -= 1
+      } else if !rangeStatusesToInject.isEmpty {
+        injected = rangeStatusesToInject.removeFirst()
+        injectedStatusDates.append(Date())
+        if changesETagAfterInjectedStatus {
+          etag = "\"resumable-downloader-test-changed\""
+        }
+      }
+      stateLock.unlock()
+      if let injected {
+        let extraHeaders = injected.headers.map { $0 + "\r\n" }.joined()
+        let response =
+          "HTTP/1.1 \(injected.status) Injected\r\n\(extraHeaders)Content-Length: 0\r\n\r\n"
+        connection.send(
+          content: Data(response.utf8),
+          completion: .contentProcessed { _ in connection.cancel() })
+        return
+      }
+    }
     var body = payload.subdata(in: Int(range.lowerBound)..<(Int(range.upperBound) + 1))
     var responseRange = range
     var shouldInjectShortResponse = false
@@ -705,7 +1149,10 @@ private final class LocalRangeServer {
     }
     responseHeaders += "Accept-Ranges: bytes\r\n"
     responseHeaders += "Content-Length: \(body.count)\r\n"
-    responseHeaders += "ETag: \(etag)\r\n"
+    stateLock.lock()
+    let currentETag = etag
+    stateLock.unlock()
+    responseHeaders += "ETag: \(currentETag)\r\n"
     responseHeaders += "Last-Modified: \(lastModified)\r\n"
     if isRangeResponse && !shouldInjectRetryableStatus {
       responseHeaders +=
@@ -723,6 +1170,16 @@ private final class LocalRangeServer {
     }
 
     let headerData = Data(responseHeaders.utf8)
+    var bodyChunkDelay = chunkDelay
+    if isRangeResponse {
+      stateLock.lock()
+      if slowRangeRequestsToInject > 0 {
+        slowRangeRequestsToInject -= 1
+        slowedOffsets.append(range.lowerBound)
+        bodyChunkDelay = slowChunkDelay
+      }
+      stateLock.unlock()
+    }
     let shouldInjectTransientFailure: Bool
     if isRangeResponse {
       stateLock.lock()
@@ -757,12 +1214,15 @@ private final class LocalRangeServer {
           self.finish(connection: connection, isRangeResponse: isRangeResponse)
           return
         }
-        self.sendBody(body, on: connection, offset: 0, isRangeResponse: isRangeResponse)
+        self.sendBody(
+          body, on: connection, offset: 0, chunkDelay: bodyChunkDelay,
+          isRangeResponse: isRangeResponse)
       })
   }
 
   private func sendBody(
-    _ body: Data, on connection: NWConnection, offset: Int, isRangeResponse: Bool
+    _ body: Data, on connection: NWConnection, offset: Int, chunkDelay: TimeInterval,
+    isRangeResponse: Bool
   ) {
     guard offset < body.count else {
       finish(connection: connection, isRangeResponse: isRangeResponse)
@@ -778,10 +1238,12 @@ private final class LocalRangeServer {
           self.finish(connection: connection, isRangeResponse: isRangeResponse)
           return
         }
-        if self.chunkDelay > 0 {
-          Thread.sleep(forTimeInterval: self.chunkDelay)
+        if chunkDelay > 0 {
+          Thread.sleep(forTimeInterval: chunkDelay)
         }
-        self.sendBody(body, on: connection, offset: end, isRangeResponse: isRangeResponse)
+        self.sendBody(
+          body, on: connection, offset: end, chunkDelay: chunkDelay,
+          isRangeResponse: isRangeResponse)
       })
   }
 

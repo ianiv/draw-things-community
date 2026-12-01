@@ -22,8 +22,13 @@ public final class ResumableDownloader: NSObject {
   public let backend: Backend
   /// Sent with every request (the HEAD probe, ranged GETs and the download task), for example
   /// an `Authorization` header for a server that needs a token. A redirect to another host drops
-  /// `Authorization` (`RedirectHeaderPolicy`), so a token never reaches a CDN.
+  /// `Authorization` (`RedirectHeaderPolicy`), and ranged GETs sent straight to a redirect's
+  /// target leave out credentials when it's another host, so a token never reaches a CDN.
   public let headers: [String: String]
+  /// Lanes, watchdog and retry timing for the segmented backend. Tests shrink the times.
+  var tuning = SegmentedResumableDownloaderBackend.Tuning()
+  /// When set, the segmented backend counts what it did here (tests).
+  var statistics: SegmentedDownloadStatistics? = nil
 
   private let lock = NSLock()
   private var probeSession: URLSession? = nil
@@ -100,10 +105,12 @@ public final class ResumableDownloader: NSObject {
     var request = URLRequest(url: remoteUrl, headers: headers)
     request.httpMethod = "HEAD"
 
+    let redirectPolicy = RedirectHeaderPolicy()
     var probeTask: URLSessionDataTask!
     probeTask = probeSession.dataTask(with: request) { [weak self] _, response, error in
       self?.handleProbeResponse(
-        token: token, response: response, error: error, userHandler: handler)
+        token: token, response: response, error: error,
+        resolveDelay: redirectPolicy.resolveWait, userHandler: handler)
     }
 
     lock.lock()
@@ -116,7 +123,7 @@ public final class ResumableDownloader: NSObject {
     self.probeTask = probeTask
     lock.unlock()
     // The probe session has no delegate of its own; the task's handles its redirects.
-    probeTask.delegate = RedirectHeaderPolicy()
+    probeTask.delegate = redirectPolicy
     probeTask.resume()
   }
 
@@ -151,7 +158,8 @@ public final class ResumableDownloader: NSObject {
 
 extension ResumableDownloader {
   fileprivate func handleProbeResponse(
-    token: UInt64, response: URLResponse?, error: Error?, userHandler: @escaping ProgressHandler
+    token: UInt64, response: URLResponse?, error: Error?, resolveDelay: TimeInterval?,
+    userHandler: @escaping ProgressHandler
   ) {
     lock.lock()
     guard generation == token else {
@@ -193,6 +201,9 @@ extension ResumableDownloader {
         sha256: sha256,
         probe: probe,
         headers: headers,
+        tuning: tuning,
+        resolveDelay: resolveDelay,
+        statistics: statistics,
         handler: wrappedHandler)
       lock.lock()
       guard generation == token else {
@@ -313,15 +324,39 @@ extension ResumableDownloader {
 /// a request's headers onto the request it redirects to, and a server that redirects a download
 /// to a CDN (Hugging Face sends LFS files to signed CDN URLs) must not hand that host the token.
 final class RedirectHeaderPolicy: NSObject, URLSessionTaskDelegate {
+  private let lock = NSLock()
+  private var resetDelay: TimeInterval? = nil
+
+  /// How long the redirecting server's `ratelimit` header said to wait before resolving again,
+  /// when it showed the quota used up (`r=0`). The Hub sends it on `/resolve/` redirects.
+  var resolveWait: TimeInterval? {
+    lock.lock()
+    defer { lock.unlock() }
+    return resetDelay
+  }
+
   static func redirectedRequest(_ request: URLRequest, from response: HTTPURLResponse)
     -> URLRequest
   {
-    let fromHost = response.url?.host?.lowercased()
-    let toHost = request.url?.host?.lowercased()
-    guard fromHost != toHost || response.url?.scheme != request.url?.scheme else { return request }
+    guard !isSameOrigin(response.url, request.url) else { return request }
     var request = request
     request.setValue(nil, forHTTPHeaderField: "Authorization")
     return request
+  }
+
+  /// Whether `headers` may go to `url` unchanged when they were meant for `original`: the same
+  /// rule as a redirect, so credentials (`Authorization`, `Proxy-Authorization`, `Cookie`) only
+  /// reach the host they were meant for, never a CDN the server pointed at.
+  static func headers(_ headers: [String: String], for url: URL, original: URL) -> [String: String]
+  {
+    guard !isSameOrigin(original, url) else { return headers }
+    let credentials: Set<String> = ["authorization", "proxy-authorization", "cookie"]
+    return headers.filter { !credentials.contains($0.key.lowercased()) }
+  }
+
+  private static func isSameOrigin(_ lhs: URL?, _ rhs: URL?) -> Bool {
+    lhs?.host?.lowercased() == rhs?.host?.lowercased()
+      && lhs?.scheme?.lowercased() == rhs?.scheme?.lowercased()
   }
 
   func urlSession(
@@ -329,6 +364,13 @@ final class RedirectHeaderPolicy: NSObject, URLSessionTaskDelegate {
     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
     completionHandler: @escaping (URLRequest?) -> Void
   ) {
+    if let value = response.value(forHTTPHeaderField: "RateLimit"),
+      let delay = rateLimitResetDelay(value)
+    {
+      lock.lock()
+      resetDelay = max(resetDelay ?? 0, delay)
+      lock.unlock()
+    }
     completionHandler(Self.redirectedRequest(request, from: response))
   }
 }

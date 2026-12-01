@@ -7,6 +7,10 @@ public struct URLDownloadProbe {
   public let etag: String?
   public let lastModified: String?
   public let supportsSegmentedDownloads: Bool
+  /// Where the HEAD ended up after redirects. Hugging Face answers `/resolve/` with a 302 to a
+  /// signed CDN URL; ranged GETs go there directly instead of paying a redirect (and one of the
+  /// Hub's rate-limited "resolvers" requests) per block. Never persisted or logged: it's signed.
+  public let finalURL: URL?
 
   public init?(httpResponse: HTTPURLResponse) {
     guard (200..<300).contains(httpResponse.statusCode) else { return nil }
@@ -23,6 +27,7 @@ public struct URLDownloadProbe {
     self.etag = httpResponse.value(forHTTPHeaderField: "ETag")
     self.lastModified = httpResponse.value(forHTTPHeaderField: "Last-Modified")
     self.supportsSegmentedDownloads = acceptsRanges
+    self.finalURL = httpResponse.url
   }
 }
 
@@ -117,6 +122,103 @@ func isTransientHTTPStatusCode(_ statusCode: Int) -> Bool {
   default:
     return false
   }
+}
+
+/// The longest any server-requested wait (`Retry-After`, a `ratelimit` reset) holds a download.
+/// A server asking for more is still retried after this, and backs off again if it refuses.
+let maximumServerRequestedDelay: TimeInterval = 120
+
+/// Parses a non-negative number of seconds from a header or query value. Rejects anything that
+/// isn't a finite, non-negative number no larger than `maximum`, so a hostile or garbled value
+/// can't overflow a later `Int`/`Date` conversion.
+func parseSeconds(_ value: String, maximum: Double) -> TimeInterval? {
+  let trimmed = value.trimmingCharacters(in: .whitespaces)
+  guard !trimmed.isEmpty, trimmed.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == ".") }),
+    let seconds = Double(trimmed), seconds.isFinite, seconds >= 0, seconds <= maximum
+  else { return nil }
+  return seconds
+}
+
+private func httpDateFormatter(_ format: String) -> DateFormatter {
+  let formatter = DateFormatter()
+  formatter.locale = Locale(identifier: "en_US_POSIX")
+  formatter.timeZone = TimeZone(identifier: "GMT")
+  formatter.dateFormat = format
+  return formatter
+}
+
+/// How long a `Retry-After` value (RFC 9110: delay-seconds or an HTTP-date) asks to wait, capped
+/// at `maximumServerRequestedDelay`. A date in the past means "now".
+func retryAfterDelay(_ value: String, now: Date = Date()) -> TimeInterval? {
+  let trimmed = value.trimmingCharacters(in: .whitespaces)
+  if let seconds = parseSeconds(trimmed, maximum: .greatestFiniteMagnitude) {
+    return min(seconds, maximumServerRequestedDelay)
+  }
+  for format in [
+    "EEE, dd MMM yyyy HH:mm:ss zzz", "EEEE, dd-MMM-yy HH:mm:ss zzz", "EEE MMM d HH:mm:ss yyyy",
+  ] {
+    if let date = httpDateFormatter(format).date(from: trimmed) {
+      let delay = date.timeIntervalSince(now)
+      guard delay.isFinite else { return nil }
+      return min(max(0, delay), maximumServerRequestedDelay)
+    }
+  }
+  return nil
+}
+
+/// The wait a `ratelimit` header (IETF RateLimit fields, as the Hub sends on `/resolve/`
+/// redirects: `"resolvers";r=0;t=167`) asks for when a quota is used up: `t` when `r` is 0,
+/// capped at `maximumServerRequestedDelay`. Nil while requests remain.
+func rateLimitResetDelay(_ value: String) -> TimeInterval? {
+  var delay: TimeInterval? = nil
+  for item in value.split(separator: ",") {
+    var remaining: TimeInterval? = nil
+    var reset: TimeInterval? = nil
+    for parameter in item.split(separator: ";") {
+      let pair = parameter.split(separator: "=", maxSplits: 1).map {
+        $0.trimmingCharacters(in: .whitespaces)
+      }
+      guard pair.count == 2 else { continue }
+      switch pair[0].lowercased() {
+      case "r":
+        remaining = parseSeconds(pair[1], maximum: .greatestFiniteMagnitude)
+      case "t":
+        reset = parseSeconds(pair[1], maximum: .greatestFiniteMagnitude)
+      default:
+        break
+      }
+    }
+    if remaining == 0, let reset {
+      delay = max(delay ?? 0, min(reset, maximumServerRequestedDelay))
+    }
+  }
+  return delay
+}
+
+/// When a signed CDN URL stops working, from its query: CloudFront's `Expires` (epoch seconds,
+/// what the Hub's xet CDN sends) or S3's `X-Amz-Date` + `X-Amz-Expires` (cdn-lfs). Nil for an
+/// unsigned URL or a value that doesn't parse.
+func signedURLExpiry(_ url: URL) -> Date? {
+  guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else {
+    return nil
+  }
+  func value(_ name: String) -> String? {
+    items.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }?.value
+  }
+  // Year 5000 in epoch seconds: anything later is garbage, and it keeps `Date` math finite.
+  let latestEpoch: Double = 95_617_584_000
+  if let expires = value("Expires"), let seconds = parseSeconds(expires, maximum: latestEpoch) {
+    return Date(timeIntervalSince1970: seconds)
+  }
+  if let signedAt = value("X-Amz-Date"),
+    let lifetime = value("X-Amz-Expires"),
+    let start = httpDateFormatter("yyyyMMdd'T'HHmmss'Z'").date(from: signedAt),
+    // SigV4 presigned URLs last at most 7 days.
+    let seconds = parseSeconds(lifetime, maximum: 7 * 24 * 60 * 60)
+  {
+    return start.addingTimeInterval(seconds)
+  }
+  return nil
 }
 
 func excludeFromBackup(_ url: URL) {
