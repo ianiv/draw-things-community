@@ -38,6 +38,8 @@ final class SegmentedResumableDownloaderBackend: NSObject, DownloadBackend {
     var maximumBackoff: TimeInterval = 60
     /// How long before a signed URL's expiry it's resolved again.
     var refreshLeadTime: TimeInterval = 300
+    /// A signed URL living less than this (by this device's clock) isn't refreshed ahead.
+    var minimumRefreshLifetime: TimeInterval = 60
   }
 
   private let remoteUrl: URL
@@ -77,9 +79,14 @@ final class SegmentedResumableDownloaderBackend: NSObject, DownloadBackend {
   private var rangeURLCameFromRefusal = false
   private var rangeURLHasWorked = false
   private var refreshDate: Date? = nil
+  /// When the current redirect target stops working; a failed refresh retries until then.
+  private var rangeURLExpiry: Date? = nil
   private var needsResolve = false
+  /// The pending resolve answers a refusal, so new ranges wait for it. A refresh ahead of
+  /// expiry runs alongside them instead.
   private var resolveAfterRefusal = false
   private var isResolving = false
+  private var resolvingForRefusal = false
   private var resolveSession: URLSession? = nil
   private var resolveNotBefore: Date? = nil
   private var resolveBackoff: TimeInterval = 0
@@ -121,7 +128,9 @@ final class SegmentedResumableDownloaderBackend: NSObject, DownloadBackend {
     let now = Date()
     if rangeURL.absoluteString != remoteUrl.absoluteString {
       self.refreshDate = Self.refreshDate(
-        for: rangeURL, resolvedAt: now, leadTime: tuning.refreshLeadTime)
+        for: rangeURL, resolvedAt: now, leadTime: tuning.refreshLeadTime,
+        minimumLifetime: tuning.minimumRefreshLifetime)
+      self.rangeURLExpiry = signedURLExpiry(rangeURL)
     }
     self.resolveNotBefore = resolveDelay.map { now.addingTimeInterval($0) }
     let delegateQueue = OperationQueue()
@@ -195,6 +204,8 @@ final class SegmentedDownloadStatistics {
     var lanesUsed: Set<Int> = []
     var laneRecycles = 0
     var resolves = 0
+    /// The lanes each session (by identity) carried tasks for.
+    var sessionLanes: [ObjectIdentifier: Set<Int>] = [:]
     /// Times a new task had the same `taskIdentifier` as one already running in another lane.
     var taskIdentifierCollisions = 0
   }
@@ -278,12 +289,14 @@ extension SegmentedResumableDownloaderBackend {
 
   /// When to resolve a signed URL again: `leadTime` before it expires, or halfway through its
   /// life if that's later. Nil for an unsigned URL, or one that by this device's clock lives
-  /// under a minute (clock skew, or a URL too short-lived to refresh ahead): a refusal
+  /// under `minimumLifetime` (clock skew, or a URL too short-lived to refresh ahead): a refusal
   /// re-resolves those instead.
-  static func refreshDate(for url: URL, resolvedAt: Date, leadTime: TimeInterval) -> Date? {
+  static func refreshDate(
+    for url: URL, resolvedAt: Date, leadTime: TimeInterval, minimumLifetime: TimeInterval = 60
+  ) -> Date? {
     guard let expiry = signedURLExpiry(url) else { return nil }
     let lifetime = expiry.timeIntervalSince(resolvedAt)
-    guard lifetime.isFinite, lifetime >= 60 else { return nil }
+    guard lifetime.isFinite, lifetime >= minimumLifetime else { return nil }
     return resolvedAt.addingTimeInterval(max(lifetime - leadTime, lifetime / 2))
   }
 
@@ -382,6 +395,10 @@ extension SegmentedResumableDownloaderBackend {
 
   fileprivate var isAliveLocked: Bool {
     !isCancelling && !isFinalizing && !didFinish
+  }
+
+  fileprivate var isHoldingForResolveLocked: Bool {
+    (isResolving && resolvingForRefusal) || (needsResolve && resolveAfterRefusal)
   }
 
   fileprivate var usesRedirectTargetLocked: Bool {
@@ -507,24 +524,32 @@ extension SegmentedResumableDownloaderBackend {
       if !needsResolve, !isResolving, let refreshDate, refreshDate <= now {
         needsResolve = true
       }
-      // Hold new ranges while the URL is being resolved again; the ones in flight carry on.
-      if needsResolve || isResolving {
-        var shouldResolve = false
-        if needsResolve && !isResolving {
-          if let resolveNotBefore, resolveNotBefore > now {
-            armWakeLocked(at: resolveNotBefore)
-          } else {
-            needsResolve = false
-            isResolving = true
-            shouldResolve = true
-          }
+      var shouldResolve = false
+      if needsResolve && !isResolving {
+        if let resolveNotBefore, resolveNotBefore > now {
+          armWakeLocked(at: resolveNotBefore)
+        } else {
+          needsResolve = false
+          isResolving = true
+          resolvingForRefusal = resolveAfterRefusal
+          resolveAfterRefusal = false
+          shouldResolve = true
         }
+      }
+      // After a refusal, hold new ranges until the URL is resolved again (the ones in flight
+      // carry on). A refresh ahead of expiry doesn't hold anything: the URL still works.
+      if isHoldingForResolveLocked {
         isScheduling = false
         lock.unlock()
         if shouldResolve {
           resolve()
         }
         return
+      }
+      if shouldResolve {
+        lock.unlock()
+        resolve()
+        continue
       }
       if let notBefore, notBefore > now {
         armWakeLocked(at: notBefore)
@@ -571,6 +596,7 @@ extension SegmentedResumableDownloaderBackend {
         }
         statistics.update {
           $0.lanesUsed.insert(laneIndex)
+          $0.sessionLanes[ObjectIdentifier(session), default: []].insert(laneIndex)
           if collides {
             $0.taskIdentifierCollisions += 1
           }
@@ -709,25 +735,32 @@ extension SegmentedResumableDownloaderBackend {
     fail(ResumableDownloader.DownloadError.local(error))
   }
 
-  /// A 429 or 503: every lane waits, for `Retry-After` when the server gave one, otherwise for
-  /// an exponential backoff that the next 206 resets. Before, each block slept 2 s on its own
-  /// while other lanes' completions refilled the slot at once, so nothing really waited.
+  /// The next pause after a 429/503: the server's `Retry-After` (at least 1 s, so `0` or a past
+  /// date can't set every lane hammering) the first time, else `initialBackoff`; then double
+  /// for each consecutive one, never shorter than what the server asked.
+  fileprivate func escalatedBackoff(_ current: TimeInterval, response: HTTPURLResponse?, now: Date)
+    -> TimeInterval
+  {
+    let serverDelay = response?.value(forHTTPHeaderField: "Retry-After")
+      .flatMap { retryAfterDelay($0, now: now) }
+      .map { max(1, $0) }
+    let next =
+      current == 0
+      ? (serverDelay ?? tuning.initialBackoff) : min(tuning.maximumBackoff, current * 2)
+    return max(next, serverDelay ?? 0)
+  }
+
+  /// A 429 or 503: every lane waits (`escalatedBackoff`) and the next 206 resets the backoff.
+  /// Before, each block slept 2 s on its own while other lanes' completions refilled the slot at
+  /// once, so nothing really waited.
   fileprivate func throttleLocked(_ response: HTTPURLResponse, now: Date) {
-    let delay: TimeInterval
-    if let value = response.value(forHTTPHeaderField: "Retry-After"),
-      let retryAfter = retryAfterDelay(value, now: now)
-    {
-      delay = retryAfter
-    } else if let notBefore, notBefore > now {
-      // Other lanes' requests were already in flight when the pause began; their refusals
-      // don't escalate it.
-      delay = notBefore.timeIntervalSince(now)
-    } else {
-      backoff = backoff == 0 ? tuning.initialBackoff : min(tuning.maximumBackoff, backoff * 2)
-      delay = backoff
+    // Other lanes' requests were already in flight when the pause began; their refusals don't
+    // escalate it.
+    if let notBefore, notBefore > now {
+      return
     }
-    let date = now.addingTimeInterval(delay)
-    notBefore = max(notBefore ?? date, date)
+    backoff = escalatedBackoff(backoff, response: response, now: now)
+    notBefore = now.addingTimeInterval(backoff)
     lastThrottleDate = now
   }
 
@@ -746,7 +779,14 @@ extension SegmentedResumableDownloaderBackend {
       lock.unlock()
       return
     }
-    if download.rangeURLGeneration < rangeURLGeneration || isResolving {
+    if download.rangeURLGeneration < rangeURLGeneration {
+      lock.unlock()
+      scheduleMoreTasks()
+      return
+    }
+    if isResolving {
+      // A refresh already under way now answers this refusal: hold new ranges for it.
+      resolvingForRefusal = true
       lock.unlock()
       scheduleMoreTasks()
       return
@@ -758,8 +798,18 @@ extension SegmentedResumableDownloaderBackend {
       return
     }
     if rangeURLCameFromRefusal && !rangeURLHasWorked {
+      // A fresh target refused too. Some signed URLs only work for the method they were signed
+      // for (SigV4 binds it) or the address that asked, so a HEAD's target can refuse every GET.
+      // Send ranges to `remoteUrl` and let each follow its own redirect, as before ranges went
+      // straight to the target; only a refusal of that (not a redirect target) fails the download.
+      rangeURL = remoteUrl
+      rangeHeaders = headers
+      rangeURLGeneration += 1
+      rangeURLHasWorked = false
+      refreshDate = nil
+      rangeURLExpiry = nil
       lock.unlock()
-      fail(ResumableDownloader.DownloadError.server(status))
+      scheduleMoreTasks()
       return
     }
     needsResolve = true
@@ -800,6 +850,8 @@ extension SegmentedResumableDownloaderBackend {
       return
     }
     isResolving = false
+    let forRefusal = resolvingForRefusal
+    resolvingForRefusal = false
     resolveSession = nil
     let now = Date()
     if let resolveWait {
@@ -808,36 +860,57 @@ extension SegmentedResumableDownloaderBackend {
     }
     lock.unlock()
 
+    // Why a resolve didn't produce a URL, when that isn't the file changing.
+    enum Failure {
+      case retry(HTTPURLResponse?)
+      case fail(Error)
+    }
+    var failure: Failure? = nil
+    var fresh: URLDownloadProbe? = nil
     if let error = error as? NSError {
       if isTransientDownloadError(error)
         || (error.domain == NSURLErrorDomain && error.code == URLError.cancelled.rawValue)
       {
-        retryResolve(after: nil)
+        failure = .retry(nil)
       } else {
-        fail(ResumableDownloader.DownloadError.local(error))
+        failure = .fail(ResumableDownloader.DownloadError.local(error))
+      }
+    } else if let httpResponse = response as? HTTPURLResponse {
+      let status = httpResponse.statusCode
+      if !(200..<300).contains(status) {
+        // 401/403/404 among the failures: the repo is gated, the token is wrong or the file is
+        // gone.
+        failure =
+          isTransientHTTPStatusCode(status)
+          ? .retry(httpResponse) : .fail(ResumableDownloader.DownloadError.server(status))
+      } else if let probe = URLDownloadProbe(httpResponse: httpResponse) {
+        fresh = probe
+      } else {
+        failure = .fail(ResumableDownloader.DownloadError.unexpected)
+      }
+    } else {
+      failure = .fail(ResumableDownloader.DownloadError.unexpected)
+    }
+
+    if let failure {
+      if forRefusal {
+        switch failure {
+        case .retry(let response):
+          retryResolve(after: response)
+        case .fail(let error):
+          fail(error)
+        }
+      } else {
+        // A refresh ahead of expiry: the current URL still works, so nothing fails. Try again
+        // later, until it expires; after that a refusal resolves it the usual way.
+        retryRefresh(after: response as? HTTPURLResponse, now: now)
       }
       return
     }
-    guard let httpResponse = response as? HTTPURLResponse else {
-      fail(ResumableDownloader.DownloadError.unexpected)
-      return
-    }
-    let status = httpResponse.statusCode
-    guard (200..<300).contains(status) else {
-      if isTransientHTTPStatusCode(status) {
-        retryResolve(after: httpResponse)
-      } else {
-        // 401/403/404 among them: the repo is gated, the token is wrong or the file is gone.
-        fail(ResumableDownloader.DownloadError.server(status))
-      }
-      return
-    }
+    guard let fresh else { return }
     // A different length or validator means the file changed under the download: stop rather
     // than mix two versions. The manifest won't match the next probe, so it starts over.
-    guard let fresh = URLDownloadProbe(httpResponse: httpResponse),
-      fresh.expectedLength == probe.expectedLength,
-      fresh.etag == probe.etag
-    else {
+    guard fresh.expectedLength == probe.expectedLength, fresh.etag == probe.etag else {
       fail(ResumableDownloader.DownloadError.unexpected)
       return
     }
@@ -857,12 +930,17 @@ extension SegmentedResumableDownloaderBackend {
     rangeURL = url
     rangeHeaders = RedirectHeaderPolicy.headers(headers, for: url, original: remoteUrl)
     rangeURLGeneration += 1
-    rangeURLCameFromRefusal = resolveAfterRefusal
-    resolveAfterRefusal = false
+    rangeURLCameFromRefusal = forRefusal
     rangeURLHasWorked = false
-    refreshDate =
-      usesRedirectTargetLocked
-      ? Self.refreshDate(for: url, resolvedAt: now, leadTime: tuning.refreshLeadTime) : nil
+    if usesRedirectTargetLocked {
+      refreshDate = Self.refreshDate(
+        for: url, resolvedAt: now, leadTime: tuning.refreshLeadTime,
+        minimumLifetime: tuning.minimumRefreshLifetime)
+      rangeURLExpiry = signedURLExpiry(url)
+    } else {
+      refreshDate = nil
+      rangeURLExpiry = nil
+    }
     resolveBackoff = 0
     lock.unlock()
     scheduleMoreTasks()
@@ -871,22 +949,27 @@ extension SegmentedResumableDownloaderBackend {
   fileprivate func retryResolve(after response: HTTPURLResponse?) {
     lock.lock()
     let now = Date()
-    let delay: TimeInterval
-    if let value = response?.value(forHTTPHeaderField: "Retry-After"),
-      let retryAfter = retryAfterDelay(value, now: now)
-    {
-      delay = retryAfter
-    } else {
-      resolveBackoff =
-        resolveBackoff == 0
-        ? tuning.initialBackoff : min(tuning.maximumBackoff, resolveBackoff * 2)
-      delay = resolveBackoff
-    }
-    let date = now.addingTimeInterval(delay)
+    resolveBackoff = escalatedBackoff(resolveBackoff, response: response, now: now)
+    let date = now.addingTimeInterval(resolveBackoff)
     resolveNotBefore = max(resolveNotBefore ?? date, date)
     needsResolve = true
+    resolveAfterRefusal = true
     lock.unlock()
     scheduleMoreTasks()
+  }
+
+  /// Schedules another refresh after a failed one, while the current URL hasn't expired.
+  fileprivate func retryRefresh(after response: HTTPURLResponse?, now: Date) {
+    lock.lock()
+    resolveBackoff = escalatedBackoff(resolveBackoff, response: response, now: now)
+    let date = now.addingTimeInterval(resolveBackoff)
+    if let rangeURLExpiry, date < rangeURLExpiry {
+      refreshDate = date
+      armWakeLocked(at: date)
+    } else {
+      refreshDate = nil
+    }
+    lock.unlock()
   }
 
   fileprivate func startWatchdogLocked() {
@@ -920,7 +1003,7 @@ extension SegmentedResumableDownloaderBackend {
       }
       lane.windowBytes = 0
     }
-    let isPaused = (notBefore.map { $0 > now } ?? false) || needsResolve || isResolving
+    let isPaused = (notBefore.map { $0 > now } ?? false) || isHoldingForResolveLocked
     guard rates.count >= tuning.minimumLanesForRecycle, !isPaused else {
       lock.unlock()
       return

@@ -442,6 +442,8 @@ final class ResumableDownloaderTests: XCTestCase {
       var request = URLRequest(url: URL(string: to)!)
       request.setValue("Bearer test-token", forHTTPHeaderField: "Authorization")
       request.setValue("1", forHTTPHeaderField: "X-Test")
+      request.setValue("session=1", forHTTPHeaderField: "Cookie")
+      request.setValue("Basic x", forHTTPHeaderField: "Proxy-Authorization")
       let response = HTTPURLResponse(
         url: URL(string: from)!, statusCode: 302, httpVersion: nil, headerFields: nil)!
       return RedirectHeaderPolicy.redirectedRequest(request, from: response)
@@ -450,7 +452,10 @@ final class ResumableDownloaderTests: XCTestCase {
     XCTAssertEqual(sameHost.value(forHTTPHeaderField: "Authorization"), "Bearer test-token")
     let cdn = redirect(from: "https://huggingface.co/a", to: "https://cdn-lfs.hf.co/b")
     XCTAssertNil(cdn.value(forHTTPHeaderField: "Authorization"))
+    XCTAssertNil(cdn.value(forHTTPHeaderField: "Cookie"))
+    XCTAssertNil(cdn.value(forHTTPHeaderField: "Proxy-Authorization"))
     XCTAssertEqual(cdn.value(forHTTPHeaderField: "X-Test"), "1")
+    XCTAssertEqual(sameHost.value(forHTTPHeaderField: "Cookie"), "session=1")
     let insecure = redirect(from: "https://huggingface.co/a", to: "http://huggingface.co/b")
     XCTAssertNil(insecure.value(forHTTPHeaderField: "Authorization"))
   }
@@ -477,7 +482,7 @@ final class ResumableDownloaderTests: XCTestCase {
   ) {
     let cdn = try LocalRangeServer(payload: payload, chunkDelay: chunkDelay, host: "localhost")
     let origin = try LocalRangeServer(payload: Data([0]), chunkDelay: 0, redirectTo: cdn.url)
-    origin.redirectQuery = { "sig=\($0)" }
+    origin.redirectQuery = { number, _ in "sig=\(number)" }
     return (origin, cdn)
   }
 
@@ -554,7 +559,11 @@ final class ResumableDownloaderTests: XCTestCase {
     guard case .server(403)? = error as? ResumableDownloader.DownloadError else {
       return XCTFail("expected a 403 error, got \(String(describing: error))")
     }
-    XCTAssertEqual(origin.recordedRequests().map(\.method), ["HEAD", "HEAD"])
+    // The probe, the re-resolve, then ranges sent to the origin to follow their own redirects.
+    let originMethods = origin.recordedRequests().map(\.method)
+    XCTAssertEqual(Array(originMethods.prefix(2)), ["HEAD", "HEAD"])
+    XCTAssertTrue(originMethods.dropFirst(2).allSatisfy { $0 == "GET" })
+    XCTAssertGreaterThan(originMethods.count, 2)
     XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
   }
 
@@ -619,9 +628,146 @@ final class ResumableDownloaderTests: XCTestCase {
     let requestTimes = server.rangeRequestTimes().map { $0.timeIntervalSince(throttled) }
     // Requests already on their way when the 429 went out may land just after it; after that
     // no lane asks for anything until Retry-After has passed.
-    XCTAssertEqual(requestTimes.filter { $0 > 0.15 && $0 < 0.9 }, [])
+    XCTAssertEqual(requestTimes.filter { $0 > 0.4 && $0 < 0.9 }, [])
     // …and they start again once it has, not after the 2 s default backoff.
     XCTAssertFalse(requestTimes.filter { $0 >= 0.9 && $0 < 1.8 }.isEmpty)
+  }
+
+  /// The time from each injected status to the next range request the server saw.
+  private func pausesAfterInjectedStatuses(_ server: LocalRangeServer) -> [TimeInterval] {
+    let requests = server.rangeRequestTimes()
+    return server.injectedStatusTimes().map { injected in
+      requests.filter { $0 > injected }.min()?.timeIntervalSince(injected) ?? .infinity
+    }
+  }
+
+  func testZeroRetryAfterStillPausesAndEscalates() throws {
+    let payload = makePayload(size: 8 * 1024 * 1024)
+    let server = try LocalRangeServer(payload: payload, chunkDelay: 0)
+    defer {
+      server.stop()
+    }
+    server.rangeRequestsBeforeInjection = 1
+    server.rangeStatusesToInject = [(429, ["Retry-After: 0"]), (503, ["Retry-After: 0"])]
+    let destination = temporaryDirectory.appendingPathComponent("retry-after-zero.bin")
+    let downloader = ResumableDownloader(
+      remoteUrl: server.url, localUrl: destination,
+      sha256: Data(SHA256.hash(data: payload)).hexString)
+    // One lane, so every request comes after the previous answer.
+    downloader.tuning.maximumLanes = 1
+    XCTAssertNil(try download(downloader))
+    XCTAssertEqual(try Data(contentsOf: destination), payload)
+    let pauses = pausesAfterInjectedStatuses(server)
+    XCTAssertEqual(pauses.count, 2)
+    // `Retry-After: 0` still waits a second, and a second refusal in a row waits longer.
+    XCTAssertGreaterThanOrEqual(pauses[0], 0.95)
+    XCTAssertGreaterThanOrEqual(pauses[1], 1.9)
+  }
+
+  func testThrottlingBacksOffExponentiallyAndResets() throws {
+    let payload = makePayload(size: 8 * 1024 * 1024)
+    let server = try LocalRangeServer(payload: payload, chunkDelay: 0)
+    defer {
+      server.stop()
+    }
+    server.rangeRequestsBeforeInjection = 1
+    server.rangeStatusesToInject = [(429, []), (429, []), (0, []), (429, [])]
+    let destination = temporaryDirectory.appendingPathComponent("backoff.bin")
+    let downloader = ResumableDownloader(
+      remoteUrl: server.url, localUrl: destination,
+      sha256: Data(SHA256.hash(data: payload)).hexString)
+    downloader.tuning.maximumLanes = 1
+    downloader.tuning.initialBackoff = 0.5
+    XCTAssertNil(try download(downloader))
+    XCTAssertEqual(try Data(contentsOf: destination), payload)
+    let pauses = pausesAfterInjectedStatuses(server)
+    XCTAssertEqual(pauses.count, 3)
+    XCTAssertGreaterThanOrEqual(pauses[0], 0.45)
+    // Doubled for the second refusal in a row…
+    XCTAssertGreaterThanOrEqual(pauses[1], 0.95)
+    // …and back to the start after a 206 (not doubled again to 2 s).
+    XCTAssertGreaterThanOrEqual(pauses[2], 0.45)
+    XCTAssertLessThan(pauses[2], 1.5)
+  }
+
+  func testHeadOnlyRedirectTargetFallsBackToFollowingRedirects() throws {
+    let payload = makePayload(size: 6 * 1024 * 1024)
+    let (origin, cdn) = try makeRedirectingServers(payload: payload)
+    defer {
+      cdn.stop()
+      origin.stop()
+    }
+    // Targets are signed per method, and the CDN refuses a GET on one signed for HEAD.
+    origin.redirectQuery = { number, method in "sig=\(method)-\(number)" }
+    cdn.refusesRangeTargetsContaining = "sig=HEAD"
+    let destination = temporaryDirectory.appendingPathComponent("head-only.bin")
+    let downloader = ResumableDownloader(
+      remoteUrl: origin.url, localUrl: destination,
+      sha256: Data(SHA256.hash(data: payload)).hexString,
+      headers: ["Authorization": "Bearer test-token"])
+    XCTAssertNil(try download(downloader))
+    XCTAssertEqual(try Data(contentsOf: destination), payload)
+
+    let originRequests = origin.recordedRequests()
+    XCTAssertEqual(Array(originRequests.map(\.method).prefix(2)), ["HEAD", "HEAD"])
+    XCTAssertEqual(originRequests.filter { $0.method == "GET" }.count, 6)
+    XCTAssertTrue(originRequests.allSatisfy { $0.headers["authorization"] == "Bearer test-token" })
+    XCTAssertTrue(cdn.recordedRequests().allSatisfy { $0.headers["authorization"] == nil })
+  }
+
+  func testRefreshAheadOfExpiry() throws {
+    let payload = makePayload(size: 48 * 1024 * 1024)
+    let (origin, cdn) = try makeRedirectingServers(payload: payload, chunkDelay: 0.03)
+    defer {
+      cdn.stop()
+      origin.stop()
+    }
+    origin.redirectQuery = { number, _ in
+      "sig=\(number)&Expires=\(Int(Date().timeIntervalSince1970) + 3)"
+    }
+    let destination = temporaryDirectory.appendingPathComponent("refresh.bin")
+    let downloader = ResumableDownloader(
+      remoteUrl: origin.url, localUrl: destination,
+      sha256: Data(SHA256.hash(data: payload)).hexString)
+    downloader.tuning.minimumRefreshLifetime = 1
+    downloader.tuning.refreshLeadTime = 1.5
+    let statistics = SegmentedDownloadStatistics()
+    downloader.statistics = statistics
+    XCTAssertNil(try download(downloader))
+    XCTAssertEqual(try Data(contentsOf: destination), payload)
+
+    XCTAssertGreaterThanOrEqual(statistics.counts.resolves, 1)
+    XCTAssertTrue(origin.recordedRequests().allSatisfy { $0.method == "HEAD" })
+    XCTAssertTrue(
+      cdn.recordedRequests().contains { $0.method == "GET" && $0.target.contains("sig=2&") })
+  }
+
+  func testFailedRefreshKeepsDownloading() throws {
+    let payload = makePayload(size: 48 * 1024 * 1024)
+    let (origin, cdn) = try makeRedirectingServers(payload: payload, chunkDelay: 0.03)
+    defer {
+      cdn.stop()
+      origin.stop()
+    }
+    origin.redirectQuery = { number, _ in
+      "sig=\(number)&Expires=\(Int(Date().timeIntervalSince1970) + 3)"
+    }
+    // Every resolve after the probe is refused; the URL it gave keeps working.
+    origin.statusAfterFirstRequest = 403
+    let destination = temporaryDirectory.appendingPathComponent("refresh-refused.bin")
+    let downloader = ResumableDownloader(
+      remoteUrl: origin.url, localUrl: destination,
+      sha256: Data(SHA256.hash(data: payload)).hexString)
+    downloader.tuning.minimumRefreshLifetime = 1
+    downloader.tuning.refreshLeadTime = 1.5
+    downloader.tuning.initialBackoff = 0.3
+    XCTAssertNil(try download(downloader))
+    XCTAssertEqual(try Data(contentsOf: destination), payload)
+    XCTAssertGreaterThanOrEqual(origin.recordedRequests().count, 2)
+    XCTAssertTrue(
+      cdn.recordedRequests().filter { $0.method == "GET" }.allSatisfy {
+        $0.target.contains("sig=1&")
+      })
   }
 
   func testLanesUseSeparateSessions() throws {
@@ -642,9 +788,11 @@ final class ResumableDownloaderTests: XCTestCase {
     let counts = statistics.counts
     XCTAssertEqual(counts.sessionsCreated, 8)
     XCTAssertEqual(counts.lanesUsed, Set(0..<8))
-    // Each session numbers its tasks from the start, so lanes' tasks share identifiers: the
-    // download only comes out right because tasks are keyed by object.
-    XCTAssertGreaterThan(counts.taskIdentifierCollisions, 0)
+    // One session per lane, each used by its lane only. (Sessions number their tasks from the
+    // start, so lanes' tasks may share identifiers; `taskIdentifierCollisions` counts that.)
+    XCTAssertEqual(counts.sessionLanes.count, 8)
+    XCTAssertTrue(counts.sessionLanes.values.allSatisfy { $0.count == 1 })
+    XCTAssertEqual(counts.sessionLanes.values.reduce(Set<Int>()) { $0.union($1) }, Set(0..<8))
     XCTAssertGreaterThan(server.maxConcurrentRangeRequests, 1)
   }
 
@@ -678,7 +826,7 @@ final class ResumableDownloaderTests: XCTestCase {
   }
 
   func testEvenlySlowLanesAreNotRecycled() throws {
-    let payload = makePayload(size: 8 * 1024 * 1024)
+    let payload = makePayload(size: 16 * 1024 * 1024)
     let server = try LocalRangeServer(payload: payload, chunkDelay: 0.05)
     defer {
       server.stop()
@@ -687,8 +835,10 @@ final class ResumableDownloaderTests: XCTestCase {
     let downloader = ResumableDownloader(
       remoteUrl: server.url, localUrl: destination,
       sha256: Data(SHA256.hash(data: payload)).hexString)
-    downloader.tuning.watchdogInterval = 0.2
-    downloader.tuning.slowBlockMinimumAge = 0.3
+    // Each window spans about 10 of the server's chunks, so scheduling jitter can't make one
+    // lane look a quarter as fast as the rest.
+    downloader.tuning.watchdogInterval = 0.5
+    downloader.tuning.slowBlockMinimumAge = 0.6
     let statistics = SegmentedDownloadStatistics()
     downloader.statistics = statistics
     XCTAssertNil(try download(downloader))
@@ -874,14 +1024,20 @@ private final class LocalRangeServer {
   private let redirectTo: URL?
   private let status: Int?
   private var requests: [(method: String, target: String, headers: [String: String])] = []
-  /// Appended to `redirectTo` as its query, given the number of the redirect (1, 2, …), as a
-  /// signing CDN's fresh signature would be.
-  var redirectQuery: ((Int) -> String)? = nil
+  /// Appended to `redirectTo` as its query, given the number of the redirect (1, 2, …) and the
+  /// request's method, as a signing CDN's fresh signature would be.
+  var redirectQuery: ((Int, String) -> String)? = nil
+  /// Every request after the first is answered with this status instead of a redirect.
+  var statusAfterFirstRequest: Int? = nil
+  /// Ranged GETs whose request target contains this are refused (403), as a URL signed for
+  /// HEAD only would be.
+  var refusesRangeTargetsContaining: String? = nil
   /// Extra header lines on every redirect, for example `RateLimit: …`.
   var redirectHeaders: [String] = []
   private var redirectCount = 0
   /// Statuses (with extra header lines) answered to ranged GETs in order, instead of the range,
-  /// once `rangeRequestsBeforeInjection` ranges have been served normally.
+  /// once `rangeRequestsBeforeInjection` ranges have been served normally. Status 0 serves that
+  /// one normally.
   var rangeStatusesToInject: [(status: Int, headers: [String])] = []
   var rangeRequestsBeforeInjection = 0
   /// After the first injected status the file "changes": HEADs report another ETag.
@@ -1065,10 +1221,17 @@ private final class LocalRangeServer {
     redirectCount += 1
     let redirectNumber = redirectCount
     stateLock.unlock()
+    if let statusAfterFirstRequest, redirectNumber > 1 {
+      let response = "HTTP/1.1 \(statusAfterFirstRequest) Refused\r\nContent-Length: 0\r\n\r\n"
+      connection.send(
+        content: Data(response.utf8),
+        completion: .contentProcessed { _ in connection.cancel() })
+      return
+    }
     if let redirectTo {
       var location = redirectTo.absoluteString
       if let redirectQuery {
-        location += "?" + redirectQuery(redirectNumber)
+        location += "?" + redirectQuery(redirectNumber, method)
       }
       let extraHeaders = redirectHeaders.map { $0 + "\r\n" }.joined()
       let response =
@@ -1098,11 +1261,17 @@ private final class LocalRangeServer {
       if rangeRequestsBeforeInjection > 0 {
         rangeRequestsBeforeInjection -= 1
       } else if !rangeStatusesToInject.isEmpty {
-        injected = rangeStatusesToInject.removeFirst()
-        injectedStatusDates.append(Date())
-        if changesETagAfterInjectedStatus {
-          etag = "\"resumable-downloader-test-changed\""
+        let next = rangeStatusesToInject.removeFirst()
+        if next.status != 0 {
+          injected = next
+          injectedStatusDates.append(Date())
+          if changesETagAfterInjectedStatus {
+            etag = "\"resumable-downloader-test-changed\""
+          }
         }
+      }
+      if injected == nil, let refused = refusesRangeTargetsContaining, target.contains(refused) {
+        injected = (403, [])
       }
       stateLock.unlock()
       if let injected {

@@ -320,7 +320,7 @@ extension ResumableDownloader {
   }
 }
 
-/// Drops `Authorization` from a redirected request that goes to another host. URLSession copies
+/// Drops credentials (`credentialHeaders`) from a redirected request that goes to another host. URLSession copies
 /// a request's headers onto the request it redirects to, and a server that redirects a download
 /// to a CDN (Hugging Face sends LFS files to signed CDN URLs) must not hand that host the token.
 final class RedirectHeaderPolicy: NSObject, URLSessionTaskDelegate {
@@ -340,9 +340,15 @@ final class RedirectHeaderPolicy: NSObject, URLSessionTaskDelegate {
   {
     guard !isSameOrigin(response.url, request.url) else { return request }
     var request = request
-    request.setValue(nil, forHTTPHeaderField: "Authorization")
+    let fields = request.allHTTPHeaderFields.map { Array($0.keys) } ?? []
+    for field in fields where credentialHeaders.contains(field.lowercased()) {
+      request.setValue(nil, forHTTPHeaderField: field)
+    }
     return request
   }
+
+  /// Headers that carry credentials, lowercased: never sent to a host they weren't meant for.
+  static let credentialHeaders: Set<String> = ["authorization", "proxy-authorization", "cookie"]
 
   /// Whether `headers` may go to `url` unchanged when they were meant for `original`: the same
   /// rule as a redirect, so credentials (`Authorization`, `Proxy-Authorization`, `Cookie`) only
@@ -350,8 +356,7 @@ final class RedirectHeaderPolicy: NSObject, URLSessionTaskDelegate {
   static func headers(_ headers: [String: String], for url: URL, original: URL) -> [String: String]
   {
     guard !isSameOrigin(original, url) else { return headers }
-    let credentials: Set<String> = ["authorization", "proxy-authorization", "cookie"]
-    return headers.filter { !credentials.contains($0.key.lowercased()) }
+    return headers.filter { !credentialHeaders.contains($0.key.lowercased()) }
   }
 
   private static func isSameOrigin(_ lhs: URL?, _ rhs: URL?) -> Bool {
