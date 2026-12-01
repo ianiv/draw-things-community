@@ -3,9 +3,9 @@
     {
       "identity" : "ccv",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/liuliu/ccv.git",
+      "location" : "https://github.com/ianiv/ccv.git",
       "state" : {
-        "revision" : "aa1174828ceb0c0dad481397560ef0f4bf60b4f1"
+        "revision" : "fa38f90dd291258cb127bf74a89ab024f10a93db"
       }
     },
     {
@@ -44,9 +44,9 @@
     {
       "identity" : "s4nnc",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/liuliu/s4nnc.git",
+      "location" : "https://github.com/ianiv/s4nnc.git",
       "state" : {
-        "revision" : "857de0f68341587c7000ca734f77899b0c4a6c9e"
+        "revision" : "c3e4cc27f5be95108a8990e25ca9a7e52914a269"
       }
     },
     {

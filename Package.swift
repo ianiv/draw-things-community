@@ -12,11 +12,11 @@ let package = Package(
   ],
   dependencies: [
     .package(
-      url: "https://github.com/liuliu/ccv.git", revision: "aa1174828ceb0c0dad481397560ef0f4bf60b4f1"
+      url: "https://github.com/ianiv/ccv.git", revision: "fa38f90dd291258cb127bf74a89ab024f10a93db"
     ),
     .package(
-      url: "https://github.com/liuliu/s4nnc.git",
-      revision: "857de0f68341587c7000ca734f77899b0c4a6c9e"),
+      url: "https://github.com/ianiv/s4nnc.git",
+      revision: "c3e4cc27f5be95108a8990e25ca9a7e52914a269"),
     .package(
       url: "https://github.com/liuliu/dflat.git",
       revision: "73925e51e4f44add842177a229f9990cb13711ff"),
