@@ -11,6 +11,9 @@ public enum MemoryCapacity: Comparable {
 
 public struct FirstStage<FloatType: TensorNumeric & BinaryFloatingPoint> {
   public let filePath: String
+  /// The file `encode` and `sample` read the encoder from: `filePath` unless the generation encodes
+  /// with a different VAE file than it decodes with (`LocalImageGenerator.autoencoderForEncoding`).
+  public let encoderFilePath: String
   public let version: ModelVersion
   public let highPrecisionKeysAndValues: Bool
   public let externalOnDemand: Bool
@@ -37,9 +40,10 @@ public struct FirstStage<FloatType: TensorNumeric & BinaryFloatingPoint> {
     tiledDecoding: TiledConfiguration,
     tiledDiffusion: TiledConfiguration, externalOnDemand: Bool, usesFlashAttention: Bool,
     alternativeFilePath: String?, alternativeDecoderVersion: AlternativeDecoderVersion?,
-    deviceProperties: DeviceProperties
+    encoderFilePath: String? = nil, deviceProperties: DeviceProperties
   ) {
     self.filePath = filePath
+    self.encoderFilePath = encoderFilePath ?? filePath
     self.version = version
     self.latentsScaling = latentsScaling
     self.highPrecisionKeysAndValues = highPrecisionKeysAndValues
@@ -1523,6 +1527,7 @@ extension FirstStage {
   )
     -> (DynamicGraph.Tensor<FloatType>, Model?)
   {
+    let filePath = encoderFilePath
     var shape = x.shape
     let batchSize = shape[0]
     precondition(shape[1] % 16 == 0)

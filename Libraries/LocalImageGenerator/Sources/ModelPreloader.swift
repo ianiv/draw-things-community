@@ -1284,7 +1284,7 @@ extension ModelPreloader {
       return nil
     }
     guard let firstStageEncoder = firstStageEncoder,
-      firstStageEncoderFilePath == firstStage.filePath,
+      firstStageEncoderFilePath == firstStage.encoderFilePath,
       firstStageEncoderExternalOnDemand == firstStage.externalOnDemand,
       firstStageEncoderVersion == firstStage.version,
       firstStageEncoderScale == scale,
@@ -1302,7 +1302,7 @@ extension ModelPreloader {
   ) -> (DynamicGraph.Tensor<FloatType>, DynamicGraph.Tensor<FloatType>) {
     if (mode == .preload || mode == .yes) && isEnabled {
       firstStageEncoder = x.2
-      firstStageEncoderFilePath = firstStage.filePath
+      firstStageEncoderFilePath = firstStage.encoderFilePath
       firstStageEncoderExternalOnDemand = firstStage.externalOnDemand
       firstStageEncoderVersion = firstStage.version
       firstStageEncoderScale = scale
@@ -1319,7 +1319,7 @@ extension ModelPreloader {
   {
     if (mode == .preload || mode == .yes) && isEnabled {
       firstStageEncoder = x.1
-      firstStageEncoderFilePath = firstStage.filePath
+      firstStageEncoderFilePath = firstStage.encoderFilePath
       firstStageEncoderExternalOnDemand = firstStage.externalOnDemand
       firstStageEncoderVersion = firstStage.version
       firstStageEncoderScale = scale
@@ -1336,7 +1336,7 @@ extension ModelPreloader {
   {
     if (mode == .preload || mode == .yes) && isEnabled {
       firstStageEncoder = x.1
-      firstStageEncoderFilePath = firstStage.filePath
+      firstStageEncoderFilePath = firstStage.encoderFilePath
       firstStageEncoderExternalOnDemand = firstStage.externalOnDemand
       firstStageEncoderVersion = firstStage.version
       firstStageEncoderScale = scale

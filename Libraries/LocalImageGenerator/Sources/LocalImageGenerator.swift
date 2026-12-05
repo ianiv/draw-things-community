@@ -47,6 +47,18 @@ public struct LocalImageGenerator: ImageGenerator {
   /// model a picture puts it in its editing behavior for the start of the run, which softens the
   /// hard text-to-image rendering. 0 is off. Set on a copy for one `generate` call like `scheduler`.
   public var emptyPictureSteps = 0
+  /// The VAE file that decodes this generation's latents, in place of the model's own
+  /// (`ModelZoo.autoencoderForModel`); nil keeps the model's. The caller is responsible for the
+  /// file fitting the model's VAE architecture: `FirstStage` builds the model's decoder and reads
+  /// this file's `__decoder__` weights into it. Würstchen decodes stage A with it. Set on a copy
+  /// for one `generate` call like `scheduler`.
+  public var autoencoderForDecoding: String? = nil
+  /// The VAE file that encodes this generation's input images (image to image, inpainting, video
+  /// first frames, references), in place of the model's own; nil keeps the model's. A
+  /// decoder-only VAE leaves this nil, so the model's encoder still makes the latents its decoder
+  /// is trained on. Würstchen stage C encodes with the model's own EfficientNet regardless. Set on
+  /// a copy for one `generate` call like `scheduler`.
+  public var autoencoderForEncoding: String? = nil
   private let tokenizerV1Factory: () -> TextualInversionAttentionCLIPTokenizer
   private let tokenizerV2Factory: () -> TextualInversionAttentionCLIPTokenizer
   private let tokenizerXLFactory: () -> TextualInversionAttentionCLIPTokenizer
@@ -1725,6 +1737,16 @@ extension LocalImageGenerator {
 }
 
 extension LocalImageGenerator {
+  /// The VAE files that decode and encode for `file`: the model's own, or the generator's
+  /// `autoencoderForDecoding` / `autoencoderForEncoding` overrides.
+  private func autoencoderFiles(forModel file: String) -> (decoder: String, encoder: String) {
+    let modelAutoencoder =
+      ModelZoo.autoencoderForModel(file).flatMap {
+        ModelZoo.isModelDownloaded($0) ? $0 : nil
+      } ?? ImageGeneratorUtils.defaultAutoencoder
+    return (autoencoderForDecoding ?? modelAutoencoder, autoencoderForEncoding ?? modelAutoencoder)
+  }
+
   private func kandinskyTokenize(
     graph: DynamicGraph, text: String, negativeText: String, negativePromptForImagePrior: Bool
   ) -> (
@@ -4613,10 +4635,7 @@ extension LocalImageGenerator {
     let condAug = configuration.condAug
     let startFrameCfg = configuration.startFrameCfg
     let clipSkip = Int(configuration.clipSkip)
-    let autoencoderFile =
-      ModelZoo.autoencoderForModel(file).flatMap {
-        ModelZoo.isModelDownloaded($0) ? $0 : nil
-      } ?? ImageGeneratorUtils.defaultAutoencoder
+    let (autoencoderFile, autoencoderEncoderFile) = autoencoderFiles(forModel: file)
     // Always enable for Hunyuan.
     let isGuidanceEmbedEnabled =
       ModelZoo.guidanceEmbedForModel(file) && configuration.speedUpWithGuidanceEmbed
@@ -5070,8 +5089,10 @@ extension LocalImageGenerator {
       }
     }
     if vaeExternalOnDemand {
-      TensorData.makeExternalData(
-        for: ModelZoo.filePathForModelDownloaded(autoencoderFile), graph: graph)
+      for autoencoder in Set([autoencoderFile, autoencoderEncoderFile]) {
+        TensorData.makeExternalData(
+          for: ModelZoo.filePathForModelDownloaded(autoencoder), graph: graph)
+      }
     }
     if dmExternalOnDemand, let diffusionMappingFile = diffusionMappingFile {
       TensorData.makeExternalData(
@@ -5320,6 +5341,7 @@ extension LocalImageGenerator {
         externalOnDemand: vaeExternalOnDemand, usesFlashAttention: isMFAEnabled,
         alternativeFilePath: alternativeDecoderFilePath,
         alternativeDecoderVersion: alternativeDecoderVersion,
+        encoderFilePath: ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
         deviceProperties: DeviceCapability.deviceProperties)
       var batchSize = (batchSize, 0)
       switch modelVersion {
@@ -5632,6 +5654,7 @@ extension LocalImageGenerator {
         externalOnDemand: vaeExternalOnDemand, usesFlashAttention: isMFAEnabled,
         alternativeFilePath: alternativeDecoderFilePath,
         alternativeDecoderVersion: alternativeDecoderVersion,
+        encoderFilePath: ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
         deviceProperties: DeviceCapability.deviceProperties)
 
       if DeviceCapability.isLowPerformance {
@@ -6256,10 +6279,7 @@ extension LocalImageGenerator {
     let condAug = configuration.condAug
     let startFrameCfg = configuration.startFrameCfg
     let clipSkip = Int(configuration.clipSkip)
-    let autoencoderFile =
-      ModelZoo.autoencoderForModel(file).flatMap {
-        ModelZoo.isModelDownloaded($0) ? $0 : nil
-      } ?? ImageGeneratorUtils.defaultAutoencoder
+    let (autoencoderFile, autoencoderEncoderFile) = autoencoderFiles(forModel: file)
     let isGuidanceEmbedEnabled =
       ModelZoo.guidanceEmbedForModel(file) && configuration.speedUpWithGuidanceEmbed
     // H3 Image never uses CFG; see generateTextOnly.
@@ -6635,8 +6655,10 @@ extension LocalImageGenerator {
       }
     }
     if vaeExternalOnDemand {
-      TensorData.makeExternalData(
-        for: ModelZoo.filePathForModelDownloaded(autoencoderFile), graph: graph)
+      for autoencoder in Set([autoencoderFile, autoencoderEncoderFile]) {
+        TensorData.makeExternalData(
+          for: ModelZoo.filePathForModelDownloaded(autoencoder), graph: graph)
+      }
     }
     if dmExternalOnDemand, let diffusionMappingFile = diffusionMappingFile {
       TensorData.makeExternalData(
@@ -6756,6 +6778,8 @@ extension LocalImageGenerator {
         externalOnDemand: vaeExternalOnDemand, usesFlashAttention: isMFAEnabled,
         alternativeFilePath: alternativeDecoderFilePath,
         alternativeDecoderVersion: alternativeDecoderVersion,
+        encoderFilePath: modelVersion == .wurstchenStageC
+          ? nil : ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
         deviceProperties: DeviceCapability.deviceProperties)
       // Check if strength is 0.
       guard initTimestep.roundedDownStartStep < sampling.steps && configuration.strength > 0 else {
@@ -6991,6 +7015,7 @@ extension LocalImageGenerator {
           externalOnDemand: vaeExternalOnDemand, usesFlashAttention: isMFAEnabled,
           alternativeFilePath: alternativeDecoderFilePath,
           alternativeDecoderVersion: alternativeDecoderVersion,
+          encoderFilePath: ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
           deviceProperties: DeviceCapability.deviceProperties)
         let (sample, encodedImage) = modelPreloader.consumeFirstStageSample(
           firstStage.sample(
@@ -7789,10 +7814,7 @@ extension LocalImageGenerator {
     let condAug = configuration.condAug
     let startFrameCfg = configuration.startFrameCfg
     let clipSkip = Int(configuration.clipSkip)
-    let autoencoderFile =
-      ModelZoo.autoencoderForModel(file).flatMap {
-        ModelZoo.isModelDownloaded($0) ? $0 : nil
-      } ?? ImageGeneratorUtils.defaultAutoencoder
+    let (autoencoderFile, autoencoderEncoderFile) = autoencoderFiles(forModel: file)
     let isGuidanceEmbedEnabled =
       ModelZoo.guidanceEmbedForModel(file) && configuration.speedUpWithGuidanceEmbed
     // H3 Image never uses CFG; see generateTextOnly.
@@ -8152,8 +8174,10 @@ extension LocalImageGenerator {
       }
     }
     if vaeExternalOnDemand {
-      TensorData.makeExternalData(
-        for: ModelZoo.filePathForModelDownloaded(autoencoderFile), graph: graph)
+      for autoencoder in Set([autoencoderFile, autoencoderEncoderFile]) {
+        TensorData.makeExternalData(
+          for: ModelZoo.filePathForModelDownloaded(autoencoder), graph: graph)
+      }
     }
     if dmExternalOnDemand, let diffusionMappingFile = diffusionMappingFile {
       TensorData.makeExternalData(
@@ -8264,6 +8288,8 @@ extension LocalImageGenerator {
         externalOnDemand: vaeExternalOnDemand, usesFlashAttention: isMFAEnabled,
         alternativeFilePath: alternativeDecoderFilePath,
         alternativeDecoderVersion: alternativeDecoderVersion,
+        encoderFilePath: modelVersion == .wurstchenStageC
+          ? nil : ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
         deviceProperties: DeviceCapability.deviceProperties)
       var firstPassImage: DynamicGraph.Tensor<FloatType>
       if modelVersion == .wurstchenStageC {
@@ -8506,6 +8532,7 @@ extension LocalImageGenerator {
           externalOnDemand: vaeExternalOnDemand, usesFlashAttention: isMFAEnabled,
           alternativeFilePath: alternativeDecoderFilePath,
           alternativeDecoderVersion: alternativeDecoderVersion,
+          encoderFilePath: ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
           deviceProperties: DeviceCapability.deviceProperties)
         let (sample, _) = modelPreloader.consumeFirstStageSample(
           firstStage.sample(
@@ -8761,10 +8788,7 @@ extension LocalImageGenerator {
     let condAug = configuration.condAug
     let startFrameCfg = configuration.startFrameCfg
     let clipSkip = Int(configuration.clipSkip)
-    let autoencoderFile =
-      ModelZoo.autoencoderForModel(file).flatMap {
-        ModelZoo.isModelDownloaded($0) ? $0 : nil
-      } ?? ImageGeneratorUtils.defaultAutoencoder
+    let (autoencoderFile, autoencoderEncoderFile) = autoencoderFiles(forModel: file)
     let isGuidanceEmbedEnabled =
       ModelZoo.guidanceEmbedForModel(file) && configuration.speedUpWithGuidanceEmbed
     // H3 Image never uses CFG; see generateTextOnly.
@@ -9124,8 +9148,10 @@ extension LocalImageGenerator {
       }
     }
     if vaeExternalOnDemand {
-      TensorData.makeExternalData(
-        for: ModelZoo.filePathForModelDownloaded(autoencoderFile), graph: graph)
+      for autoencoder in Set([autoencoderFile, autoencoderEncoderFile]) {
+        TensorData.makeExternalData(
+          for: ModelZoo.filePathForModelDownloaded(autoencoder), graph: graph)
+      }
     }
     if dmExternalOnDemand, let diffusionMappingFile = diffusionMappingFile {
       TensorData.makeExternalData(
@@ -9235,6 +9261,8 @@ extension LocalImageGenerator {
         externalOnDemand: vaeExternalOnDemand, usesFlashAttention: isMFAEnabled,
         alternativeFilePath: alternativeDecoderFilePath,
         alternativeDecoderVersion: alternativeDecoderVersion,
+        encoderFilePath: modelVersion == .wurstchenStageC
+          ? nil : ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
         deviceProperties: DeviceCapability.deviceProperties)
       var firstPassImage: DynamicGraph.Tensor<FloatType>
       if modelVersion == .wurstchenStageC {
@@ -9624,6 +9652,7 @@ extension LocalImageGenerator {
           externalOnDemand: vaeExternalOnDemand, usesFlashAttention: isMFAEnabled,
           alternativeFilePath: alternativeDecoderFilePath,
           alternativeDecoderVersion: alternativeDecoderVersion,
+          encoderFilePath: ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
           deviceProperties: DeviceCapability.deviceProperties)
         let (sample, _) = modelPreloader.consumeFirstStageSample(
           firstStage.sample(

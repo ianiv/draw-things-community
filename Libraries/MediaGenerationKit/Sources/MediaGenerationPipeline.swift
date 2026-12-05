@@ -221,6 +221,14 @@ public struct MediaGenerationPipeline: Sendable {
     /// (`LocalImageGenerator.emptyPictureSteps`, KJNodes' "text with empty image"); 0 is off.
     /// Local generation only, like `scheduler`.
     public var emptyPictureSteps = 0
+    /// A VAE file to decode with in place of the model's own
+    /// (`LocalImageGenerator.autoencoderForDecoding`); nil keeps the model's. It must fit the
+    /// model's VAE architecture. Local generation only, like `scheduler`.
+    public var autoencoderForDecoding: String? = nil
+    /// A VAE file to encode input images with in place of the model's own
+    /// (`LocalImageGenerator.autoencoderForEncoding`); nil keeps the model's. Local generation
+    /// only, like `scheduler`.
+    public var autoencoderForEncoding: String? = nil
 
     /// The engine's Self-Refine settings, nil when off or when the values refine nothing.
     public var selfRefineConfiguration: SelfRefine.Configuration? {
@@ -798,6 +806,8 @@ public struct MediaGenerationPipeline: Sendable {
                   scheduler: configuration.scheduler,
                   selfRefine: configuration.selfRefineConfiguration,
                   emptyPictureSteps: configuration.emptyPictureSteps,
+                  autoencoderForDecoding: configuration.autoencoderForDecoding,
+                  autoencoderForEncoding: configuration.autoencoderForEncoding,
                   image: executionInputs.image,
                   mask: executionInputs.mask,
                   hints: executionInputs.hints,

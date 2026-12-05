@@ -197,6 +197,8 @@ internal enum MediaGenerationExecutionUtilities {
     scheduler: Denoiser.Scheduler = .samplerDefault,
     selfRefine: SelfRefine.Configuration? = nil,
     emptyPictureSteps: Int = 0,
+    autoencoderForDecoding: String? = nil,
+    autoencoderForEncoding: String? = nil,
     image: Data? = nil,
     mask: Data? = nil,
     hints: [MediaGenerationExecutionHint] = [],
@@ -205,14 +207,18 @@ internal enum MediaGenerationExecutionUtilities {
     completion: @escaping (Result<[Tensor<FloatType>], MediaGenerationKitError>) -> Void
   ) {
     queue.async {
-      // The scheduler and Self-Refine ride on a copy of the local generator for this call only.
+      // The scheduler, Self-Refine and VAE overrides ride on a copy of the local generator for
+      // this call only.
       var generator = generator
-      if scheduler != .samplerDefault || selfRefine != nil || emptyPictureSteps > 0,
+      if scheduler != .samplerDefault || selfRefine != nil || emptyPictureSteps > 0
+        || autoencoderForDecoding != nil || autoencoderForEncoding != nil,
         var localGenerator = generator as? LocalImageGenerator
       {
         localGenerator.scheduler = scheduler
         localGenerator.selfRefine = selfRefine
         localGenerator.emptyPictureSteps = emptyPictureSteps
+        localGenerator.autoencoderForDecoding = autoencoderForDecoding
+        localGenerator.autoencoderForEncoding = autoencoderForEncoding
         generator = localGenerator
       }
       let targetWidth = Int(configuration.startWidth) * 64
@@ -358,6 +364,8 @@ extension MediaGenerationEnvironment.Storage {
     scheduler: Denoiser.Scheduler = .samplerDefault,
     selfRefine: SelfRefine.Configuration? = nil,
     emptyPictureSteps: Int = 0,
+    autoencoderForDecoding: String? = nil,
+    autoencoderForEncoding: String? = nil,
     image: Data? = nil,
     mask: Data? = nil,
     hints: [MediaGenerationExecutionHint] = [],
@@ -379,6 +387,8 @@ extension MediaGenerationEnvironment.Storage {
       scheduler: scheduler,
       selfRefine: selfRefine,
       emptyPictureSteps: emptyPictureSteps,
+      autoencoderForDecoding: autoencoderForDecoding,
+      autoencoderForEncoding: autoencoderForEncoding,
       image: image,
       mask: mask,
       hints: hints,
