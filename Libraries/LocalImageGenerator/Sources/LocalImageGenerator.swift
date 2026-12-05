@@ -1667,7 +1667,7 @@ extension LocalImageGenerator {
     let audioContext =
       audioContext
       ?? audio.map { waveform in
-        let encoderFilePath = ModelZoo.audioEncoderForModel(file).map {
+        let encoderFilePath = audioEncoderFile(forModel: file).map {
           fileMapping[$0] ?? ModelZoo.filePathForModelDownloaded($0)
         }
         return AudioConditioningContext(
@@ -1683,7 +1683,7 @@ extension LocalImageGenerator {
         audioHint.isEmpty, audioContext == nil, mask == nil,
         let plan = MiniMaxH3ReferencePlan(
           references, canvas: image, pictureCount: shuffles.filter { $0.1 > 0 }.count,
-          audioEncoderFilePath: ModelZoo.audioEncoderForModel(file).map {
+          audioEncoderFilePath: audioEncoderFile(forModel: file).map {
             fileMapping[$0] ?? ModelZoo.filePathForModelDownloaded($0)
           })
       else { return (nil, nil, 1) }
@@ -1745,6 +1745,15 @@ extension LocalImageGenerator {
         ModelZoo.isModelDownloaded($0) ? $0 : nil
       } ?? ImageGeneratorUtils.defaultAutoencoder
     return (autoencoderForDecoding ?? modelAutoencoder, autoencoderForEncoding ?? modelAutoencoder)
+  }
+
+  /// The file that encodes `file`'s audio input (`ModelZoo.audioEncoderForModel`). MiniMax H3's is
+  /// its VAE, so `autoencoderForEncoding` replaces it there, as it does the video encoder.
+  private func audioEncoderFile(forModel file: String) -> String? {
+    guard ModelZoo.versionForModel(file) == .minimaxH3, let autoencoderForEncoding else {
+      return ModelZoo.audioEncoderForModel(file)
+    }
+    return autoencoderForEncoding
   }
 
   private func kandinskyTokenize(
@@ -5341,7 +5350,8 @@ extension LocalImageGenerator {
         externalOnDemand: vaeExternalOnDemand, usesFlashAttention: isMFAEnabled,
         alternativeFilePath: alternativeDecoderFilePath,
         alternativeDecoderVersion: alternativeDecoderVersion,
-        encoderFilePath: ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
+        encoderFilePath: modelVersion == .wurstchenStageC
+          ? nil : ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
         deviceProperties: DeviceCapability.deviceProperties)
       var batchSize = (batchSize, 0)
       switch modelVersion {
@@ -5654,7 +5664,8 @@ extension LocalImageGenerator {
         externalOnDemand: vaeExternalOnDemand, usesFlashAttention: isMFAEnabled,
         alternativeFilePath: alternativeDecoderFilePath,
         alternativeDecoderVersion: alternativeDecoderVersion,
-        encoderFilePath: ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
+        encoderFilePath: modelVersion == .wurstchenStageC
+          ? nil : ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
         deviceProperties: DeviceCapability.deviceProperties)
 
       if DeviceCapability.isLowPerformance {
