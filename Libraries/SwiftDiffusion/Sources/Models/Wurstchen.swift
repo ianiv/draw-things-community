@@ -953,6 +953,7 @@ public func WurstchenStageAEncoder(batchSize: Int) -> (Model, ModelWeightMapper)
   let conv2d = Convolution(
     groups: 1, filters: 4, filterSize: [1, 1], hint: Hint(stride: [1, 1]), format: .OIHW)
   out = conv2d(out)
+  let outLayer = j
   let mapper: ModelWeightMapper = { format in
     var mapping = ModelWeightMapping()
     mapping["in_block.1.weight"] = [convIn.weight.name]
@@ -960,29 +961,18 @@ public func WurstchenStageAEncoder(batchSize: Int) -> (Model, ModelWeightMapper)
     for mapper in mappers {
       mapping.merge(mapper(format)) { v, _ in v }
     }
-    /*
-    let down_blocks_3_0_weight = state_dict["down_blocks.3.0.weight"].float().cpu()
-    let down_blocks_3_1_weight = state_dict["down_blocks.3.1.weight"].float().cpu()
-    let down_blocks_3_1_running_mean = state_dict["down_blocks.3.1.running_mean"].float().cpu()
-    let down_blocks_3_1_running_var = state_dict["down_blocks.3.1.running_var"].float().cpu()
-    let down_blocks_3_1_bias = state_dict["down_blocks.3.1.bias"].float().cpu()
-    let w_conv = down_blocks_3_0_weight.view(4, -1)
-    let w_bn = torch.diag(
-      down_blocks_3_1_weight.div(torch.sqrt(1e-5 + down_blocks_3_1_running_var)))
-    let fused_weight = torch.mm(w_bn, w_conv).numpy()
-    conv2d.weight.copy(from: try! Tensor<Float>(numpy: fused_weight))
-    let b_bn =
-      down_blocks_3_1_bias
-      - down_blocks_3_1_weight.mul(down_blocks_3_1_running_mean).div(
-        torch.sqrt(down_blocks_3_1_running_var + 1e-5))
-    conv2d.bias.copy(from: try! Tensor<Float>(numpy: b_bn.numpy()))
-     */
+    // The checkpoint's 1×1 convolution has no bias and is followed by a batch norm (the `.1`
+    // next to it, epsilon 1e-5) that a reader folds into this weight and bias.
+    mapping["down_blocks.\(outLayer).0.weight"] = [conv2d.weight.name]
+    mapping["down_blocks.\(outLayer).1.bias"] = [conv2d.bias.name]
     return mapping
   }
   return (Model([x], [out]), mapper)
 }
 
-public func WurstchenStageADecoder(batchSize: Int, height: Int, width: Int) -> (Model, ModelWeightMapper) {
+public func WurstchenStageADecoder(batchSize: Int, height: Int, width: Int) -> (
+  Model, ModelWeightMapper
+) {
   let x = Input()
   let cHidden = [384, 192]
   let convIn = Convolution(
