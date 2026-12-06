@@ -921,7 +921,7 @@ private func StageAResBlock(prefix: String, channels: Int) -> (Model, ModelWeigh
   return (Model([x], [out]), mapper)
 }
 
-func WurstchenStageAEncoder(batchSize: Int) -> (Model, ModelWeightMapper) {
+public func WurstchenStageAEncoder(batchSize: Int) -> (Model, ModelWeightMapper) {
   let x = Input()
   let cHidden = [192, 384]
   let convIn = Convolution(
@@ -982,7 +982,7 @@ func WurstchenStageAEncoder(batchSize: Int) -> (Model, ModelWeightMapper) {
   return (Model([x], [out]), mapper)
 }
 
-func WurstchenStageADecoder(batchSize: Int, height: Int, width: Int) -> (Model, ModelWeightMapper) {
+public func WurstchenStageADecoder(batchSize: Int, height: Int, width: Int) -> (Model, ModelWeightMapper) {
   let x = Input()
   let cHidden = [384, 192]
   let convIn = Convolution(

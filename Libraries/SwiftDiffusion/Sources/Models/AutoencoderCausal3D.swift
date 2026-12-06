@@ -751,7 +751,7 @@ private func NCHWDecoderCausal3D(
   return (mapper, Model([x, causalAttentionMask], [out]))
 }
 
-func EncoderCausal3D(
+public func EncoderCausal3D(
   channels: [Int], numRepeat: Int, startWidth: Int, startHeight: Int, startDepth: Int,
   format: TensorFormat
 )
@@ -771,7 +771,7 @@ func EncoderCausal3D(
   }
 }
 
-func DecoderCausal3D(
+public func DecoderCausal3D(
   channels: [Int], numRepeat: Int, startWidth: Int, startHeight: Int,
   startDepth: Int, paddingFinalConvLayer: Bool, format: TensorFormat
 )

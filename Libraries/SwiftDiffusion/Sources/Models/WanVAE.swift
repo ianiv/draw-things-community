@@ -1715,7 +1715,7 @@ private func NCHWWanEncoderCausal3D(
   return (mapper, Model([x], [out]))
 }
 
-func WanDecoderCausal3D(
+public func WanDecoderCausal3D(
   channels: [Int], numRepeat: Int, startWidth: Int, startHeight: Int,
   startDepth: Int, paddingFinalConvLayer: Bool, wan22: Bool, outputChannels: Int,
   highPrecisionFinalNorm: Bool, usesFlashAttention: Bool, format: TensorFormat
@@ -1737,7 +1737,7 @@ func WanDecoderCausal3D(
   }
 }
 
-func WanEncoderCausal3D(
+public func WanEncoderCausal3D(
   channels: [Int], numRepeat: Int, startWidth: Int, startHeight: Int, startDepth: Int,
   wan22: Bool, inputChannels: Int, usesFlashAttention: Bool, format: TensorFormat
 ) -> (ModelWeightMapper, Model) {
