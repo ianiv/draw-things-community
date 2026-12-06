@@ -38,6 +38,9 @@ public final class AutoencoderImporter {
     case diffusers
     /// A Wan VAE whose 3D convolutions were cut down to 2D.
     case twoDimensional
+    /// Stable Diffusion's LDM names (`mid.block_1`, `up.N.block.M`), as ComfyUI saves
+    /// Hunyuan's VAE.
+    case ldm
   }
 
   /// The VAE families FirstStage builds, each shared by the versions in `versions`.
@@ -171,9 +174,10 @@ public final class AutoencoderImporter {
   }
 
   /// Names the architecture and naming of a VAE from its tensor names and shapes, without
-  /// reading weights.
-  public static func detect(filePath: String) -> Detection? {
-    guard let (_, stateDict) = try? load(filePath: filePath) else { return nil }
+  /// reading weights. Nil when the file isn't a VAE of a family the engine builds; throws when it
+  /// can't be read or names a tensor twice (`Error.duplicateTensor`).
+  public static func detect(filePath: String) throws -> Detection? {
+    let (_, stateDict) = try load(filePath: filePath)
     return detect(stateDict: stateDict)
   }
 
@@ -197,7 +201,8 @@ public final class AutoencoderImporter {
     if let convIn = stateDict["decoder.conv_in.conv.weight"], convIn.shape.count == 5 {
       switch convIn.shape[1] {
       case 16:
-        return detection(.hunyuanVideo, .original)
+        let isLDM = stateDict["decoder.mid.block_1.conv1.conv.weight"] != nil
+        return detection(.hunyuanVideo, isLDM ? .ldm : .original)
       case 128:
         // LTX-2 and LTX-2.3 differ only in their block layout, so ask the mappers.
         for architecture in [Architecture.ltx2_3, .ltx2] {
@@ -253,10 +258,11 @@ public final class AutoencoderImporter {
     guard !FileManager.default.fileExists(atPath: destination) else {
       throw Error.destinationExists
     }
-    let (archive, stateDict) = try Self.load(filePath: filePath)
-    guard let detection = Self.detect(stateDict: stateDict) else {
+    let (archive, loaded) = try Self.load(filePath: filePath)
+    guard let detection = Self.detect(stateDict: loaded) else {
       throw Error.notAnAutoencoder
     }
+    let stateDict = try Self.canonicalized(loaded, for: detection)
     guard detection.isConvertible else {
       throw Error.layoutNotSupported(detection.layout)
     }
@@ -369,7 +375,9 @@ public final class AutoencoderImporter {
         }
       }
       for mapping in mappings {
-        try Self.verify(temporary, into: mapping, shapes: written[mapping.part] ?? [:])
+        try Self.verify(
+          temporary, architecture: architecture, modifier: modifier, part: mapping.part,
+          layout: detection.layout, shapes: written[mapping.part] ?? [:])
       }
       if case .klF8(32) = architecture, let meanDescriptor = stateDict["bn.running_mean"],
         let varianceDescriptor = stateDict["bn.running_var"]
@@ -403,9 +411,6 @@ extension AutoencoderImporter {
     /// Source tensor name (as `normalizedName` leaves it) to engine parameter names.
     var map: ModelWeightMapping
     var part: Part
-    /// The compiled decoder or encoder the names come from, for reading the result back.
-    var model: Model
-    var graph: DynamicGraph
     var storeKeys: Set<String> {
       Set(map.values.flatMap { $0 }.filter { !$0.isEmpty }.map { "__\(part.rawValue)__[\($0)]" })
     }
@@ -420,6 +425,14 @@ extension AutoencoderImporter {
     for architecture: Architecture, modifier: SamplerModifier, part: Part,
     layout: Layout = .original
   ) -> Mapping {
+    return build(architecture, modifier: modifier, part: part, layout: layout).mapping
+  }
+
+  /// `mapping(for:modifier:part:layout:)` with the compiled model it comes from, to read weights
+  /// into.
+  private static func build(
+    _ architecture: Architecture, modifier: SamplerModifier, part: Part, layout: Layout
+  ) -> (mapping: Mapping, model: Model, graph: DynamicGraph) {
     let graph = DynamicGraph()
     return graph.withNoGrad {
       let format: ModelWeightFormat = layout == .diffusers ? .diffusers : .generativeModels
@@ -557,7 +570,7 @@ extension AutoencoderImporter {
       for (key, value) in map {
         normalized[sourcePrefix + normalizedName(key)] = value
       }
-      return Mapping(map: normalized, part: part, model: model, graph: graph)
+      return (Mapping(map: normalized, part: part), model, graph)
     }
   }
 
@@ -574,17 +587,27 @@ extension AutoencoderImporter {
     return graph.variable(mask)
   }
 
-  /// Reads the written file into the compiled decoder or encoder, the way FirstStage reads it,
-  /// and fails unless every parameter is filled from a tensor of the same element count.
-  private static func verify(_ filePath: String, into mapping: Mapping, shapes: [String: [Int]])
-    throws
-  {
+  /// Reads the written file into a freshly built decoder or encoder, the way FirstStage reads it,
+  /// and fails unless every parameter is filled from a tensor of the same element count. The
+  /// model and its weights go away on return, so decoder and encoder are never loaded together.
+  private static func verify(
+    _ filePath: String, architecture: Architecture, modifier: SamplerModifier, part: Part,
+    layout: Layout, shapes: [String: [Int]]
+  ) throws {
+    let (_, model, graph) = build(architecture, modifier: modifier, part: part, layout: layout)
     var mismatched = [String]()
-    let result = try mapping.graph.openStore(filePath, flags: .readOnly) { store in
+    let result = try graph.openStore(filePath, flags: .readOnly) { store in
       do {
-        try store.read(mapping.part.rawValue, model: mapping.model, strict: true) {
+        try store.read(part.rawValue, model: model, strict: true) {
           name, _, _, shape in
-          guard let stored = shapes[name], stored.reduce(1, *) == shape.reduce(1, *) else {
+          let parameter = Array(shape)
+          // LTX-2's encoder keeps 128 of the checkpoint's 129 output channels (the last one is
+          // only for training), and the engine reads the leading rows of the stored tensor.
+          guard let stored = shapes[name],
+            stored.reduce(1, *) == parameter.reduce(1, *)
+              || (stored.count == parameter.count && stored[0] >= parameter[0]
+                && stored.dropFirst().elementsEqual(parameter.dropFirst()))
+          else {
             mismatched.append(name)
             return .fail
           }
@@ -639,6 +662,106 @@ extension AutoencoderImporter {
       ],
       Set(norm + [convolution, "down_blocks.3.1.num_batches_tracked"])
     )
+  }
+
+  /// Renames a detected layout's tensors to the names the family's mapper reads: ComfyUI's LDM
+  /// names for Hunyuan become the diffusers names of Hunyuan's own release, and Wan 2.2's nested
+  /// `upsamples.N.upsamples.M` (`downsamples`) blocks are numbered straight through, as the Wan
+  /// mapper counts them.
+  private static func canonicalized(
+    _ stateDict: [String: TensorDescriptor], for detection: Detection
+  ) throws -> [String: TensorDescriptor] {
+    let rename: (String) -> String
+    switch (detection.architecture, detection.layout) {
+    case (.hunyuanVideo, .ldm):
+      let upBlocks =
+        (stateDict.keys.compactMap { name -> Int? in
+          let parts = name.split(separator: ".")
+          guard parts.count > 2, parts[0] == "decoder", parts[1] == "up" else { return nil }
+          return Int(parts[2])
+        }.max() ?? -1) + 1
+      rename = { hunyuanDiffusersName($0, upBlocks: upBlocks) }
+    case (.wan2_1, .original), (.wan2_2, .original):
+      var groupSizes = [String: [Int: Int]]()
+      for name in stateDict.keys {
+        guard let (group, block, member) = wanNestedBlock(name) else { continue }
+        groupSizes[group, default: [:]][block] = max(
+          groupSizes[group, default: [:]][block] ?? 0, member + 1)
+      }
+      guard !groupSizes.isEmpty else { return stateDict }
+      rename = { name in
+        guard let (group, block, member) = wanNestedBlock(name),
+          let sizes = groupSizes[group]
+        else { return name }
+        let offset = (0..<block).reduce(0) { $0 + (sizes[$1] ?? 0) }
+        let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+        return ([group, "\(offset + member)"] + parts[5...].map(String.init)).joined(separator: ".")
+      }
+    default:
+      return stateDict
+    }
+    var renamed = [String: TensorDescriptor]()
+    for (key, value) in stateDict {
+      let name = rename(key)
+      guard renamed[name] == nil else {
+        throw Error.duplicateTensor(name)
+      }
+      renamed[name] = value
+    }
+    return renamed
+  }
+
+  /// `decoder.upsamples.N.upsamples.M.…` (or the encoder's `downsamples`) as
+  /// (`decoder.upsamples`, N, M).
+  private static func wanNestedBlock(_ name: String) -> (String, Int, Int)? {
+    let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count > 5,
+      (parts[0] == "decoder" && parts[1] == "upsamples")
+        || (parts[0] == "encoder" && parts[1] == "downsamples"),
+      parts[3] == parts[1], let block = Int(parts[2]), let member = Int(parts[4])
+    else { return nil }
+    return ("\(parts[0]).\(parts[1])", block, member)
+  }
+
+  /// One of ComfyUI's LDM names for Hunyuan's VAE in the diffusers form the Hunyuan mapper reads.
+  /// LDM counts up blocks from the output end; diffusers from the input end.
+  private static func hunyuanDiffusersName(_ name: String, upBlocks: Int) -> String {
+    var parts = name.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+    guard parts.count > 2, parts[0] == "encoder" || parts[0] == "decoder" else { return name }
+    switch parts[1] {
+    case "mid":
+      if parts[2].hasPrefix("block_"), let n = Int(parts[2].dropFirst("block_".count)) {
+        parts.replaceSubrange(1...2, with: ["mid_block", "resnets", "\(n - 1)"])
+      } else if parts[2] == "attn_1" {
+        parts.replaceSubrange(1...2, with: ["mid_block", "attentions", "0"])
+        let layers = [
+          "norm": "group_norm", "q": "to_q", "k": "to_k", "v": "to_v", "proj_out": "to_out.0",
+        ]
+        if parts.count > 4, let layer = layers[parts[4]] {
+          parts[4] = layer
+        }
+      }
+    case "down", "up":
+      guard parts.count > 4, let index = Int(parts[2]) else { return name }
+      let isUp = parts[1] == "up"
+      let blocks = [isUp ? "up_blocks" : "down_blocks", "\(isUp ? upBlocks - 1 - index : index)"]
+      switch parts[3] {
+      case "block":
+        parts.replaceSubrange(1...3, with: blocks + ["resnets"])
+      case "upsample":
+        parts.replaceSubrange(1...3, with: blocks + ["upsamplers", "0"])
+      case "downsample":
+        parts.replaceSubrange(1...3, with: blocks + ["downsamplers", "0"])
+      default:
+        return name
+      }
+    case "norm_out":
+      parts[1] = "conv_norm_out"
+    default:
+      break
+    }
+    return parts.joined(separator: ".").replacingOccurrences(
+      of: ".nin_shortcut.", with: ".conv_shortcut.")
   }
 
   /// Drops the wrappers a VAE's names come with when it's saved inside a whole checkpoint, and
