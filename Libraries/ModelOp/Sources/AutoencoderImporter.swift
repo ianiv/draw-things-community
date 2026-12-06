@@ -17,7 +17,7 @@ public final class AutoencoderImporter {
     /// The weights fit this architecture, but in a naming the engine has no mapper for (Wan's or
     /// LTX-2's diffusers layout, or a 2D-only copy of a 3D VAE).
     case layoutNotSupported(Layout)
-    /// The same tensor appears both with and without a checkpoint prefix.
+    /// The same tensor appears both with and without a checkpoint prefix, or in two namings.
     case duplicateTensor(String)
     /// Tensors that belong to the VAE (by their prefix) but that no mapper reads.
     case unmappedTensors([String])
@@ -39,7 +39,7 @@ public final class AutoencoderImporter {
     /// A Wan VAE whose 3D convolutions were cut down to 2D.
     case twoDimensional
     /// Stable Diffusion's LDM names (`mid.block_1`, `up.N.block.M`), as ComfyUI saves
-    /// Hunyuan's VAE.
+    /// Hunyuan's VAE. Hunyuan only.
     case ldm
   }
 
@@ -177,7 +177,7 @@ public final class AutoencoderImporter {
   /// reading weights. Nil when the file isn't a VAE of a family the engine builds; throws when it
   /// can't be read or names a tensor twice (`Error.duplicateTensor`).
   public static func detect(filePath: String) throws -> Detection? {
-    let (_, stateDict) = try load(filePath: filePath)
+    let (_, stateDict, _) = try load(filePath: filePath)
     return detect(stateDict: stateDict)
   }
 
@@ -258,11 +258,13 @@ public final class AutoencoderImporter {
     guard !FileManager.default.fileExists(atPath: destination) else {
       throw Error.destinationExists
     }
-    let (archive, loaded) = try Self.load(filePath: filePath)
+    let (archive, loaded, loadedNames) = try Self.load(filePath: filePath)
     guard let detection = Self.detect(stateDict: loaded) else {
       throw Error.notAnAutoencoder
     }
-    let stateDict = try Self.canonicalized(loaded, for: detection)
+    let (stateDict, fileNames) = try Self.canonicalized(
+      loaded, fileNames: loadedNames, for: detection)
+    let fileName = { (name: String) in fileNames[name] ?? name }
     guard detection.isConvertible else {
       throw Error.layoutNotSupported(detection.layout)
     }
@@ -300,7 +302,7 @@ public final class AutoencoderImporter {
     let unused = stateDict.keys.filter { !consumed.contains($0) && !isDropped($0) }
     let unmapped = unused.filter { name in architecture.prefixes.contains { name.hasPrefix($0) } }
     guard unmapped.isEmpty else {
-      throw Error.unmappedTensors(unmapped.sorted())
+      throw Error.unmappedTensors(unmapped.map(fileName).sorted())
     }
 
     let temporary = destination + ".part"
@@ -337,7 +339,8 @@ public final class AutoencoderImporter {
                   let actual = Array(value.shape)
                   if actual != expected {
                     guard actual.reduce(1, *) == expected.reduce(1, *) else {
-                      throw Error.shapeMismatch(name: key, expected: expected, actual: actual)
+                      throw Error.shapeMismatch(
+                        name: fileName(key), expected: expected, actual: actual)
                     }
                     value = value.reshaped(format: value.format, shape: TensorShape(expected))
                     reshapedTensors += 1
@@ -397,7 +400,7 @@ public final class AutoencoderImporter {
       filePath: destination, architecture: architecture, layout: detection.layout,
       decoderTensors: written[.decoder]?.count ?? 0, encoderTensors: written[.encoder]?.count ?? 0,
       carriedTensors: carriedTensors, reshapedTensors: reshapedTensors,
-      unusedTensors: unused.sorted(), batchNormStatistics: batchNormStatistics)
+      unusedTensors: unused.map(fileName).sorted(), batchNormStatistics: batchNormStatistics)
   }
 }
 
@@ -590,6 +593,9 @@ extension AutoencoderImporter {
   /// Reads the written file into a freshly built decoder or encoder, the way FirstStage reads it,
   /// and fails unless every parameter is filled from a tensor of the same element count. The
   /// model and its weights go away on return, so decoder and encoder are never loaded together.
+  /// LTX-2's encoder `conv_out` is the one exception: the file holds the checkpoint's 129 output
+  /// channels, as the engine's own LTX-2 VAE files do, and the engine's encoder has 128 (the last
+  /// one only matters in training) and reads the leading rows.
   private static func verify(
     _ filePath: String, architecture: Architecture, modifier: SamplerModifier, part: Part,
     layout: Layout, shapes: [String: [Int]]
@@ -601,11 +607,10 @@ extension AutoencoderImporter {
         try store.read(part.rawValue, model: model, strict: true) {
           name, _, _, shape in
           let parameter = Array(shape)
-          // LTX-2's encoder keeps 128 of the checkpoint's 129 output channels (the last one is
-          // only for training), and the engine reads the leading rows of the stored tensor.
           guard let stored = shapes[name],
             stored.reduce(1, *) == parameter.reduce(1, *)
-              || (stored.count == parameter.count && stored[0] >= parameter[0]
+              || (isLTX2EncoderOutput(name, architecture: architecture, part: part)
+                && stored.count == parameter.count && stored[0] == parameter[0] + 1
                 && stored.dropFirst().elementsEqual(parameter.dropFirst()))
           else {
             mismatched.append(name)
@@ -620,6 +625,13 @@ extension AutoencoderImporter {
     guard case .success = result, mismatched.isEmpty else {
       throw Error.verificationFailed(mismatched.first ?? filePath)
     }
+  }
+
+  private static func isLTX2EncoderOutput(
+    _ name: String, architecture: Architecture, part: Part
+  ) -> Bool {
+    guard architecture == .ltx2 || architecture == .ltx2_3, part == .encoder else { return false }
+    return name == "__encoder__[t-conv_out-0-0]" || name == "__encoder__[t-conv_out-0-1]"
   }
 
   /// Stage A's encoder ends in a 1×1 convolution without bias followed by a batch norm
@@ -667,11 +679,11 @@ extension AutoencoderImporter {
   /// Renames a detected layout's tensors to the names the family's mapper reads: ComfyUI's LDM
   /// names for Hunyuan become the diffusers names of Hunyuan's own release, and Wan 2.2's nested
   /// `upsamples.N.upsamples.M` (`downsamples`) blocks are numbered straight through, as the Wan
-  /// mapper counts them.
+  /// mapper counts them. `fileNames` (each name's name in the file) is carried along.
   private static func canonicalized(
-    _ stateDict: [String: TensorDescriptor], for detection: Detection
-  ) throws -> [String: TensorDescriptor] {
-    let rename: (String) -> String
+    _ stateDict: [String: TensorDescriptor], fileNames: [String: String], for detection: Detection
+  ) throws -> (stateDict: [String: TensorDescriptor], fileNames: [String: String]) {
+    let rename: (String) -> String?
     switch (detection.architecture, detection.layout) {
     case (.hunyuanVideo, .ldm):
       let upBlocks =
@@ -681,34 +693,41 @@ extension AutoencoderImporter {
           return Int(parts[2])
         }.max() ?? -1) + 1
       rename = { hunyuanDiffusersName($0, upBlocks: upBlocks) }
-    case (.wan2_1, .original), (.wan2_2, .original):
-      var groupSizes = [String: [Int: Int]]()
-      for name in stateDict.keys {
-        guard let (group, block, member) = wanNestedBlock(name) else { continue }
-        groupSizes[group, default: [:]][block] = max(
-          groupSizes[group, default: [:]][block] ?? 0, member + 1)
-      }
-      guard !groupSizes.isEmpty else { return stateDict }
+    case (.wan2_2, .original):
+      // The members of each block in WanDecoderCausal3D / WanEncoderCausal3D for Wan 2.2: three
+      // residual blocks and an upsample (two and a downsample), none after the last block.
+      let groupSizes = ["decoder.upsamples": [4, 4, 4, 3], "encoder.downsamples": [3, 3, 3, 2]]
       rename = { name in
-        guard let (group, block, member) = wanNestedBlock(name),
-          let sizes = groupSizes[group]
-        else { return name }
-        let offset = (0..<block).reduce(0) { $0 + (sizes[$1] ?? 0) }
+        guard let (group, block, member) = wanNestedBlock(name) else { return name }
+        guard let sizes = groupSizes[group], block < sizes.count, member < sizes[block] else {
+          return nil
+        }
+        let offset = sizes[..<block].reduce(0, +)
         let parts = name.split(separator: ".", omittingEmptySubsequences: false)
         return ([group, "\(offset + member)"] + parts[5...].map(String.init)).joined(separator: ".")
       }
     default:
-      return stateDict
+      return (stateDict, fileNames)
     }
     var renamed = [String: TensorDescriptor]()
+    var renamedFileNames = [String: String]()
+    var outOfRange = [String]()
     for (key, value) in stateDict {
-      let name = rename(key)
+      let fileName = fileNames[key] ?? key
+      guard let name = rename(key) else {
+        outOfRange.append(fileName)
+        continue
+      }
       guard renamed[name] == nil else {
-        throw Error.duplicateTensor(name)
+        throw Error.duplicateTensor(fileName)
       }
       renamed[name] = value
+      renamedFileNames[name] = fileName
     }
-    return renamed
+    guard outOfRange.isEmpty else {
+      throw Error.unmappedTensors(outOfRange.sorted())
+    }
+    return (renamed, renamedFileNames)
   }
 
   /// `decoder.upsamples.N.upsamples.M.…` (or the encoder's `downsamples`) as
@@ -780,7 +799,10 @@ extension AutoencoderImporter {
     return name
   }
 
-  private static func load(filePath: String) throws -> (TensorArchive, [String: TensorDescriptor]) {
+  /// The file's tensors under `normalizedName`'s names, with each one's name in the file.
+  private static func load(filePath: String) throws -> (
+    archive: TensorArchive, stateDict: [String: TensorDescriptor], fileNames: [String: String]
+  ) {
     let archive: TensorArchive
     var original = [String: TensorDescriptor]()
     if let safeTensors = SafeTensors(url: URL(fileURLWithPath: filePath)) {
@@ -803,14 +825,16 @@ extension AutoencoderImporter {
     // part of a tensor's name (a whole checkpoint also has `model.diffusion_model.`).
     let stripsModel = !original.isEmpty && original.keys.allSatisfy { $0.hasPrefix("model.") }
     var stateDict = [String: TensorDescriptor]()
+    var fileNames = [String: String]()
     for (key, value) in original {
       let name = normalizedName(stripsModel ? String(key.dropFirst("model.".count)) : key)
       guard stateDict[name] == nil else {
-        throw Error.duplicateTensor(name)
+        throw Error.duplicateTensor(key)
       }
       stateDict[name] = value
+      fileNames[name] = key
     }
-    return (archive, stateDict)
+    return (archive, stateDict, fileNames)
   }
 
   /// Splits a fused source tensor (Wan's `to_qkv`) along its first axis into the parameters the
