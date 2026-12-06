@@ -467,8 +467,8 @@ public enum QwenImage2_1VAEPart {
 }
 
 /// The diffusers names of the weights `QwenImage2_1Decoder` / `QwenImage2_1Encoder` read, each to
-/// its parameter. The layers are named after diffusers' with `_` for `.`, so a weight's parameter is
-/// `t-<name>-0-0` and a bias's `t-<name>-0-1`; RMSNorm's scale is diffusers' `gamma`. The
+/// its parameter. The layers are named after diffusers' with `_` for `.`, so a weight's parameter
+/// is `t-<name>-0-0` and a bias's `t-<name>-0-1`; RMSNorm's scale is diffusers' `gamma`. The
 /// encoder's `quant_conv` belongs to the encoder and `post_quant_conv` to the decoder. Mirrors the
 /// builders' loops above.
 public func QwenImage2_1VAEMapping(channels: [Int], part: QwenImage2_1VAEPart)
