@@ -1738,13 +1738,17 @@ extension LocalImageGenerator {
 
 extension LocalImageGenerator {
   /// The VAE files that decode and encode for `file`: the model's own, or the generator's
-  /// `autoencoderForDecoding` / `autoencoderForEncoding` overrides.
+  /// `autoencoderForDecoding` / `autoencoderForEncoding` overrides. Würstchen stage C always
+  /// encodes with its own file, whose EfficientNet (`FirstStage.encode`) no VAE replaces.
   private func autoencoderFiles(forModel file: String) -> (decoder: String, encoder: String) {
     let modelAutoencoder =
       ModelZoo.autoencoderForModel(file).flatMap {
         ModelZoo.isModelDownloaded($0) ? $0 : nil
       } ?? ImageGeneratorUtils.defaultAutoencoder
-    return (autoencoderForDecoding ?? modelAutoencoder, autoencoderForEncoding ?? modelAutoencoder)
+    let encoder =
+      ModelZoo.versionForModel(file) == .wurstchenStageC
+      ? modelAutoencoder : (autoencoderForEncoding ?? modelAutoencoder)
+    return (autoencoderForDecoding ?? modelAutoencoder, encoder)
   }
 
   /// The file that encodes `file`'s audio input (`ModelZoo.audioEncoderForModel`). MiniMax H3's is
@@ -5350,8 +5354,7 @@ extension LocalImageGenerator {
         externalOnDemand: vaeExternalOnDemand, usesFlashAttention: isMFAEnabled,
         alternativeFilePath: alternativeDecoderFilePath,
         alternativeDecoderVersion: alternativeDecoderVersion,
-        encoderFilePath: modelVersion == .wurstchenStageC
-          ? nil : ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
+        encoderFilePath: ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
         deviceProperties: DeviceCapability.deviceProperties)
       var batchSize = (batchSize, 0)
       switch modelVersion {
@@ -5664,8 +5667,7 @@ extension LocalImageGenerator {
         externalOnDemand: vaeExternalOnDemand, usesFlashAttention: isMFAEnabled,
         alternativeFilePath: alternativeDecoderFilePath,
         alternativeDecoderVersion: alternativeDecoderVersion,
-        encoderFilePath: modelVersion == .wurstchenStageC
-          ? nil : ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
+        encoderFilePath: ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
         deviceProperties: DeviceCapability.deviceProperties)
 
       if DeviceCapability.isLowPerformance {
@@ -6789,8 +6791,7 @@ extension LocalImageGenerator {
         externalOnDemand: vaeExternalOnDemand, usesFlashAttention: isMFAEnabled,
         alternativeFilePath: alternativeDecoderFilePath,
         alternativeDecoderVersion: alternativeDecoderVersion,
-        encoderFilePath: modelVersion == .wurstchenStageC
-          ? nil : ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
+        encoderFilePath: ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
         deviceProperties: DeviceCapability.deviceProperties)
       // Check if strength is 0.
       guard initTimestep.roundedDownStartStep < sampling.steps && configuration.strength > 0 else {
@@ -8299,8 +8300,7 @@ extension LocalImageGenerator {
         externalOnDemand: vaeExternalOnDemand, usesFlashAttention: isMFAEnabled,
         alternativeFilePath: alternativeDecoderFilePath,
         alternativeDecoderVersion: alternativeDecoderVersion,
-        encoderFilePath: modelVersion == .wurstchenStageC
-          ? nil : ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
+        encoderFilePath: ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
         deviceProperties: DeviceCapability.deviceProperties)
       var firstPassImage: DynamicGraph.Tensor<FloatType>
       if modelVersion == .wurstchenStageC {
@@ -9272,8 +9272,7 @@ extension LocalImageGenerator {
         externalOnDemand: vaeExternalOnDemand, usesFlashAttention: isMFAEnabled,
         alternativeFilePath: alternativeDecoderFilePath,
         alternativeDecoderVersion: alternativeDecoderVersion,
-        encoderFilePath: modelVersion == .wurstchenStageC
-          ? nil : ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
+        encoderFilePath: ModelZoo.filePathForModelDownloaded(autoencoderEncoderFile),
         deviceProperties: DeviceCapability.deviceProperties)
       var firstPassImage: DynamicGraph.Tensor<FloatType>
       if modelVersion == .wurstchenStageC {
