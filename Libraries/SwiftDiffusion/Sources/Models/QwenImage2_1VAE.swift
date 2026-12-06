@@ -460,3 +460,83 @@ public func QwenImage2_1Decoder(
     fatalError()
   }
 }
+
+public enum QwenImage2_1VAEPart {
+  case decoder
+  case encoder
+}
+
+/// The diffusers names of the weights `QwenImage2_1Decoder` / `QwenImage2_1Encoder` read, each to
+/// its parameter. The layers are named after diffusers' with `_` for `.`, so a weight's parameter is
+/// `t-<name>-0-0` and a bias's `t-<name>-0-1`; RMSNorm's scale is diffusers' `gamma`. The
+/// encoder's `quant_conv` belongs to the encoder and `post_quant_conv` to the decoder. Mirrors the
+/// builders' loops above.
+public func QwenImage2_1VAEMapping(channels: [Int], part: QwenImage2_1VAEPart)
+  -> ModelWeightMapping
+{
+  var norms = [String]()
+  var convolutions = [String]()
+  func resnet(_ prefix: String, inChannels: Int, outChannels: Int) {
+    norms += ["\(prefix).norm1", "\(prefix).norm2"]
+    convolutions += ["\(prefix).conv1", "\(prefix).conv2"]
+    if inChannels != outChannels {
+      convolutions.append("\(prefix).conv_shortcut")
+    }
+  }
+  func attention(_ prefix: String) {
+    norms.append("\(prefix).norm")
+    convolutions += ["\(prefix).to_qkv", "\(prefix).proj"]
+  }
+  func midBlock(_ side: String, channels: Int) {
+    resnet("\(side).mid_block.resnets.0", inChannels: channels, outChannels: channels)
+    attention("\(side).mid_block.attentions.0")
+    resnet("\(side).mid_block.resnets.1", inChannels: channels, outChannels: channels)
+  }
+  switch part {
+  case .decoder:
+    convolutions += ["post_quant_conv", "decoder.conv_in", "decoder.conv_out"]
+    norms.append("decoder.norm_out")
+    midBlock("decoder", channels: channels[0])
+    var previousChannel = channels[0]
+    for (i, channel) in channels.enumerated() {
+      for j in 0..<3 {
+        resnet(
+          "decoder.up_blocks.\(i).resnets.\(j)", inChannels: j == 0 ? previousChannel : channel,
+          outChannels: channel)
+      }
+      if i < channels.count - 1 {
+        convolutions.append("decoder.up_blocks.\(i).upsampler.resample.1")
+      }
+      previousChannel = channel
+    }
+  case .encoder:
+    convolutions += ["encoder.conv_in", "encoder.conv_out", "quant_conv"]
+    norms.append("encoder.norm_out")
+    var previousChannel = channels[0]
+    for (i, channel) in channels.enumerated() {
+      for j in 0..<2 {
+        resnet(
+          "encoder.down_blocks.\(i).resnets.\(j)", inChannels: j == 0 ? previousChannel : channel,
+          outChannels: channel)
+      }
+      if i < channels.count - 1 {
+        convolutions.append("encoder.down_blocks.\(i).downsampler.resample.1")
+      }
+      previousChannel = channel
+    }
+    midBlock("encoder", channels: previousChannel)
+  }
+  func parameter(_ name: String) -> String {
+    "t-" + name.split(separator: ".").joined(separator: "_")
+  }
+  var mapping = ModelWeightMapping()
+  for name in norms {
+    mapping["\(name).gamma"] = ["\(parameter(name))-0-0"]
+  }
+  for name in convolutions {
+    let base = parameter(name)
+    mapping["\(name).weight"] = ["\(base)-0-0"]
+    mapping["\(name).bias"] = ["\(base)-0-1"]
+  }
+  return mapping
+}

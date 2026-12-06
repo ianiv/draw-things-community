@@ -33,7 +33,8 @@ public final class AutoencoderImporter {
   }
 
   public enum Layout: String {
-    /// The names of the reference implementation (LDM, BFL, Wan, Hunyuan, LTX, Würstchen).
+    /// The names of the reference implementation (LDM, BFL, Wan, Hunyuan, LTX, Würstchen); for
+    /// Qwen Image 2.1, Wan's names, as ComfyUI saves it.
     case original
     case diffusers
     /// A Wan VAE whose 3D convolutions were cut down to 2D.
@@ -48,6 +49,7 @@ public final class AutoencoderImporter {
     case klF8(latentChannels: Int)
     case wan2_1
     case wan2_2
+    case qwenImage2_1
     case hunyuanVideo
     case ltx2
     case ltx2_3
@@ -72,6 +74,7 @@ public final class AutoencoderImporter {
         ]
       ),
       (.wan2_2, [.wan22_5b]),
+      (.qwenImage2_1, [.qwenImage2_1]),
       (.hunyuanVideo, [.hunyuanVideo]),
       (.ltx2, [.ltx2]),
       (.ltx2_3, [.ltx2_3]),
@@ -92,7 +95,7 @@ public final class AutoencoderImporter {
     /// Prefixes of the tensors that make up this family's VAE in a source file.
     fileprivate var prefixes: [String] {
       switch self {
-      case .klF8, .hunyuanVideo, .ltx2, .ltx2_3:
+      case .klF8, .qwenImage2_1, .hunyuanVideo, .ltx2, .ltx2_3:
         return ["decoder.", "encoder.", "quant_conv.", "post_quant_conv."]
       case .wan2_1, .wan2_2:
         return ["decoder.", "encoder.", "conv1.", "conv2."]
@@ -104,7 +107,7 @@ public final class AutoencoderImporter {
     /// Whether a source tensor belongs to the encoder side (encoder and quantization).
     fileprivate func isEncoderTensor(_ name: String) -> Bool {
       switch self {
-      case .klF8, .hunyuanVideo:
+      case .klF8, .qwenImage2_1, .hunyuanVideo:
         return name.hasPrefix("encoder.") || name.hasPrefix("quant_conv.")
       case .wan2_1, .wan2_2:
         return name.hasPrefix("encoder.") || name.hasPrefix("conv1.")
@@ -191,12 +194,23 @@ public final class AutoencoderImporter {
         hasEncoder: stateDict.keys.contains { architecture.isEncoderTensor($0) },
         isTransparent: isTransparent, isConvertible: isConvertible)
     }
+    // Wan 2.1 (and Qwen Image Layered's transparent decoder), Wan 2.2 and Qwen Image 2.1 share
+    // Wan's names and differ in their latent channels (`FirstStage.decode`'s builders).
     if let convIn = stateDict["decoder.conv1.weight"], let head = stateDict["decoder.head.2.weight"]
     {
+      guard convIn.shape.count >= 4, let outputChannels = head.shape.first else { return nil }
       let layout: Layout = convIn.shape.count == 5 ? .original : .twoDimensional
-      return detection(
-        convIn.shape[1] == 48 ? .wan2_2 : .wan2_1, layout, isTransparent: head.shape[0] == 4,
-        isConvertible: layout == .original)
+      switch convIn.shape[1] {
+      case 16, 48:
+        return detection(
+          convIn.shape[1] == 48 ? .wan2_2 : .wan2_1, layout, isTransparent: outputChannels == 4,
+          isConvertible: layout == .original)
+      case 64:
+        // Its 3D kernels have a temporal size of 1, so a 2D copy holds the same weights.
+        return detection(.qwenImage2_1, .original)
+      default:
+        return nil
+      }
     }
     if let convIn = stateDict["decoder.conv_in.conv.weight"], convIn.shape.count == 5 {
       switch convIn.shape[1] {
@@ -224,11 +238,19 @@ public final class AutoencoderImporter {
     if let convIn = stateDict["decoder.conv_in.weight"] {
       if convIn.shape.count == 5 || stateDict["decoder.mid_block.attentions.0.to_qkv.weight"] != nil
       {
-        let isTransparent = stateDict["decoder.conv_out.weight"]?.shape[0] == 4
-        return detection(
-          convIn.shape[1] == 48 ? .wan2_2 : .wan2_1,
-          convIn.shape.count == 5 ? .diffusers : .twoDimensional, isTransparent: isTransparent,
-          isConvertible: false)
+        guard convIn.shape.count >= 4 else { return nil }
+        switch convIn.shape[1] {
+        case 16, 48:
+          let isTransparent = stateDict["decoder.conv_out.weight"]?.shape.first == 4
+          return detection(
+            convIn.shape[1] == 48 ? .wan2_2 : .wan2_1,
+            convIn.shape.count == 5 ? .diffusers : .twoDimensional, isTransparent: isTransparent,
+            isConvertible: false)
+        case 64:
+          return detection(.qwenImage2_1, .diffusers)
+        default:
+          return nil
+        }
       }
       guard convIn.shape.count == 4, [4, 16, 32].contains(convIn.shape[1]) else { return nil }
       let isDiffusers = stateDict.keys.contains {
@@ -294,6 +316,9 @@ public final class AutoencoderImporter {
     if case .klF8(32) = architecture {
       consumed.formUnion(["bn.running_mean", "bn.running_var", "bn.num_batches_tracked"])
     }
+    if architecture == .qwenImage2_1 {
+      consumed.formUnion(Self.qwenImage2_1TemporalTensors)
+    }
     for mapping in mappings {
       consumed.formUnion(mapping.map.keys.filter { stateDict[$0] != nil })
     }
@@ -332,6 +357,11 @@ public final class AutoencoderImporter {
               for (name, value) in Self.split(tensor, by: element) {
                 let storeKey = "__\(mapping.part.rawValue)__[\(name)]"
                 var value = value
+                if architecture == .qwenImage2_1 {
+                  value = value.reshaped(
+                    format: value.format,
+                    shape: TensorShape(Self.qwenImage2_1Shape(Array(value.shape), of: key)))
+                }
                 if let referenceShapes {
                   guard let expected = referenceShapes[storeKey] else {
                     throw Error.unexpectedTensor(storeKey)
@@ -492,6 +522,23 @@ extension AutoencoderImporter {
             of: FloatType.self))
         model = encoder
         map = mapper(format)
+      case (.qwenImage2_1, .decoder):
+        // Channels as FirstStage builds it; the source's names are canonicalized to diffusers'.
+        let decoder = QwenImage2_1Decoder(
+          channels: [1152, 1152, 576, 288, 144], height: height, width: width,
+          highPrecisionKeysAndValues: false, usesFlashAttention: false, format: .NHWC)
+        decoder.compile(
+          inputs: graph.variable(.CPU, .NHWC(1, height, width, 64), of: FloatType.self))
+        model = decoder
+        map = QwenImage2_1VAEMapping(channels: [1152, 1152, 576, 288, 144], part: .decoder)
+      case (.qwenImage2_1, .encoder):
+        let encoder = QwenImage2_1Encoder(
+          channels: [96, 192, 384, 768, 768], height: height * 16, width: width * 16,
+          usesFlashAttention: false, format: .NHWC)
+        encoder.compile(
+          inputs: graph.variable(.CPU, .NHWC(1, height * 16, width * 16, 4), of: FloatType.self))
+        model = encoder
+        map = QwenImage2_1VAEMapping(channels: [96, 192, 384, 768, 768], part: .encoder)
       case (.hunyuanVideo, .decoder):
         let (mapper, decoder) = DecoderCausal3D(
           channels: [128, 256, 512, 512], numRepeat: 2, startWidth: width, startHeight: height,
@@ -677,7 +724,8 @@ extension AutoencoderImporter {
   }
 
   /// Renames a detected layout's tensors to the names the family's mapper reads: ComfyUI's LDM
-  /// names for Hunyuan become the diffusers names of Hunyuan's own release, and Wan 2.2's nested
+  /// names for Hunyuan become the diffusers names of Hunyuan's own release, ComfyUI's Wan names
+  /// for Qwen Image 2.1 become diffusers' (`QwenImage2_1VAEMapping`), and Wan 2.2's nested
   /// `upsamples.N.upsamples.M` (`downsamples`) blocks are numbered straight through, as the Wan
   /// mapper counts them. `fileNames` (each name's name in the file) is carried along.
   private static func canonicalized(
@@ -693,6 +741,8 @@ extension AutoencoderImporter {
           return Int(parts[2])
         }.max() ?? -1) + 1
       rename = { hunyuanDiffusersName($0, upBlocks: upBlocks) }
+    case (.qwenImage2_1, .original):
+      rename = qwenImage2_1DiffusersName
     case (.wan2_2, .original):
       // The members of each block in WanDecoderCausal3D / WanEncoderCausal3D for Wan 2.2: three
       // residual blocks and an upsample (two and a downsample), none after the last block.
@@ -728,6 +778,97 @@ extension AutoencoderImporter {
       throw Error.unmappedTensors(outOfRange.sorted())
     }
     return (renamed, renamedFileNames)
+  }
+
+  /// One of ComfyUI's Wan names for Qwen Image 2.1's VAE in diffusers' form, nil for a block
+  /// member the VAE doesn't have. Wan's `upsamples.N.upsamples.M` holds diffusers' three resnets
+  /// of up block N and then its upsampler (`downsamples`: two resnets and a downsampler), and a
+  /// residual block's `residual` sequence holds norm1, conv1, norm2 and conv2 at 0, 2, 3 and 6.
+  private static func qwenImage2_1DiffusersName(_ name: String) -> String? {
+    var parts = name.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+    guard parts.count > 1 else { return name }
+    switch parts[0] {
+    case "conv1":
+      parts[0] = "quant_conv"
+      return parts.joined(separator: ".")
+    case "conv2":
+      parts[0] = "post_quant_conv"
+      return parts.joined(separator: ".")
+    case "decoder", "encoder":
+      break
+    default:
+      return name
+    }
+    let isDecoder = parts[0] == "decoder"
+    let block: [String]
+    var rest: ArraySlice<String>
+    switch parts[1] {
+    case "conv1":
+      parts[1] = "conv_in"
+      return parts.joined(separator: ".")
+    case "head":
+      guard parts.count > 2, let layer = ["0": "norm_out", "2": "conv_out"][parts[2]] else {
+        return nil
+      }
+      return ([parts[0], layer] + parts[3...]).joined(separator: ".")
+    case "middle":
+      guard parts.count > 2, let index = Int(parts[2]), (0...2).contains(index) else { return nil }
+      if index == 1 {
+        return ([parts[0], "mid_block", "attentions", "0"] + parts[3...]).joined(separator: ".")
+      }
+      block = [parts[0], "mid_block", "resnets", "\(index / 2)"]
+      rest = parts[3...]
+    case isDecoder ? "upsamples" : "downsamples":
+      guard parts.count > 5, parts[3] == parts[1], let index = Int(parts[2]),
+        let member = Int(parts[4])
+      else { return nil }
+      let resnets = isDecoder ? 3 : 2
+      let group = isDecoder ? "up_blocks" : "down_blocks"
+      if member == resnets {
+        let resampler = isDecoder ? "upsampler" : "downsampler"
+        return ([parts[0], group, "\(index)", resampler] + parts[5...]).joined(separator: ".")
+      }
+      guard member < resnets else { return nil }
+      block = [parts[0], group, "\(index)", "resnets", "\(member)"]
+      rest = parts[5...]
+    default:
+      return name
+    }
+    let residualLayers = ["0": "norm1", "2": "conv1", "3": "norm2", "6": "conv2"]
+    switch rest.first {
+    case "residual":
+      guard rest.count > 1, let layer = residualLayers[rest[rest.startIndex + 1]] else {
+        return nil
+      }
+      rest = [layer] + rest.dropFirst(2)
+    case "shortcut":
+      rest = ["conv_shortcut"] + rest.dropFirst()
+    default:
+      return nil
+    }
+    return (block + rest).joined(separator: ".")
+  }
+
+  /// The temporal convolutions of Qwen Image 2.1's resamplers (diffusers names): the upsamplers of
+  /// up blocks 0–2 and the downsamplers of down blocks 1–3. QwenImage2_1Decoder and
+  /// QwenImage2_1Encoder decode and encode one frame, for which they never run.
+  private static let qwenImage2_1TemporalTensors: Set<String> = Set(
+    ((0..<3).map { "decoder.up_blocks.\($0).upsampler.time_conv" }
+      + (1..<4).map { "encoder.down_blocks.\($0).downsampler.time_conv" }).flatMap {
+        ["\($0).weight", "\($0).bias"]
+      })
+
+  /// A Qwen Image 2.1 tensor's shape as the engine keeps it: QwenImage2_1Decoder and
+  /// QwenImage2_1Encoder are 2D, so a 3D kernel (temporal size 1) loses its temporal axis, and an
+  /// RMSNorm scale (`[C, 1, 1(, 1)]` in the source) is `[1, C, 1, 1]`.
+  private static func qwenImage2_1Shape(_ shape: [Int], of name: String) -> [Int] {
+    if name.hasSuffix(".gamma") {
+      return [1, shape.reduce(1, *), 1, 1]
+    }
+    if shape.count == 5, shape[2] == 1 {
+      return [shape[0], shape[1], shape[3], shape[4]]
+    }
+    return shape
   }
 
   /// `decoder.upsamples.N.upsamples.M.…` (or the encoder's `downsamples`) as
