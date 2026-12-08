@@ -75,6 +75,14 @@ swift_test(
 )
 
 swift_test(
+    name = "EmptyPictureHandoverTests",
+    srcs = ["Tests/EmptyPictureHandoverTests.swift"],
+    deps = [
+        ":LocalImageGenerator",
+    ],
+)
+
+swift_test(
     name = "LongCatAvatarTests",
     srcs = ["Tests/LongCatAvatarTests.swift"],
     deps = [

@@ -5615,6 +5615,10 @@ extension LocalImageGenerator {
         }
         firstPassX_T = x
         firstPassStartStep = split
+        if split < sampling.steps {
+          EmptyPictureHandover.prepareSecondPass(
+            cachedUnder: sampler.filePath + sampler.suffix, in: weightsCache)
+        }
       }
       // A hires fix's second pass builds a UNet for the same model file and LoRAs if it has steps
       // left, so this pass hands its separately run LoRA over to it.
