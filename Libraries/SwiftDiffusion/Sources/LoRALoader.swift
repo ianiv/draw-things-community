@@ -125,7 +125,7 @@ public struct LoRALoader {
     name: String, store: DynamicGraph.Store, dataType: DataType, format: TensorFormat,
     shape: TensorShape, of: FloatType.Type = FloatType.self
   ) -> DynamicGraph.Store.ModelReaderResult {
-    if let result = loadLoKr(graph, name: name, of: FloatType.self) {
+    if let result = loadLoKr(graph, name: name, shape: shape, of: FloatType.self) {
       return result
     }
     let filesRequireMerge: Set<String> = Set(

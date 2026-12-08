@@ -129,6 +129,11 @@ public enum LoKr {
   /// kron(W1, W2) · x for x of shape [1, tokens, n · q], without forming the product: with x
   /// viewed as X (tokens × n × q), the output viewed as (tokens × m × p) is W1 · X · W2ᵀ per token,
   /// whose row i · p + k is row (i, k) of the Kronecker product. Returns [1, tokens, m · p].
+  ///
+  /// W2 is applied as a dense layer over all tokens · n rows. W1 is small (LyCORIS factors of 4 to
+  /// 16), so applying it as a dense layer too would be a matrix product with an inner size of n
+  /// over tokens · p rows, between two transposes, which is many times slower; it is a batched
+  /// product broadcast over the tokens instead, which needs no transpose.
   public static func branch(
     _ x: Model.IO, tokens: Int, factors: LoKrFactors, group: String
   ) -> Model.IO {
@@ -136,24 +141,25 @@ public enum LoKr {
     let n = factors.outerColumns
     let p = factors.innerRows
     let q = factors.innerColumns
-    func dense(_ count: Int, _ factor: String) -> Dense {
-      return Dense(
-        count: count, noBias: true,
-        name: parameterName(file: factors.file, group: group, factor: factor))
+    func name(_ factor: String) -> String {
+      return parameterName(file: factors.file, group: group, factor: factor)
     }
     var out = x.reshaped([tokens * n, q])
     if let rank = factors.innerRank {
-      out = dense(p, "w2_a")(dense(rank, "w2_b")(out))
+      out = Dense(count: p, noBias: true, name: name("w2_a"))(
+        Dense(count: rank, noBias: true, name: name("w2_b"))(out))
     } else {
-      out = dense(p, "w2")(out)
+      out = Dense(count: p, noBias: true, name: name("w2"))(out)
     }
-    out = out.reshaped([tokens, n, p]).transposed(1, 2).contiguous().reshaped([tokens * p, n])
+    let w1: Model.IO
     if let rank = factors.outerRank {
-      out = dense(m, "w1_a")(dense(rank, "w1_b")(out))
+      let a = Parameter<Float16>(.GPU(0), .HWC(1, m, rank), name: name("w1_a"))
+      let b = Parameter<Float16>(.GPU(0), .HWC(1, rank, n), name: name("w1_b"))
+      w1 = Matmul()(a, b)
     } else {
-      out = dense(m, "w1")(out)
+      w1 = Parameter<Float16>(.GPU(0), .HWC(1, m, n), name: name("w1")).io
     }
-    return out.reshaped([tokens, p, m]).transposed(1, 2).contiguous().reshaped([1, tokens, m * p])
+    return Matmul()(w1, out.reshaped([tokens, n, p])).reshaped([1, tokens, m * p])
   }
 
   /// Sums the LoKr deltas of one layer's inputs into the engine weights they feed. `targets` are
@@ -200,7 +206,7 @@ extension LoRALoader {
   /// Loads one LoKr factor (see `LoKr.parameterName`), scaled by its file's LoRA weight on the
   /// outer factor. Returns nil for any other name.
   public func loadLoKr<FloatType: TensorNumeric & BinaryFloatingPoint>(
-    _ graph: DynamicGraph, name: String, of: FloatType.Type = FloatType.self
+    _ graph: DynamicGraph, name: String, shape: TensorShape, of: FloatType.Type = FloatType.self
   ) -> DynamicGraph.Store.ModelReaderResult? {
     guard let (key, file, factor) = LoKr.storeKey(forParameter: name) else { return nil }
     guard file < stores.count,
@@ -208,14 +214,18 @@ extension LoRALoader {
     else {
       return .fail
     }
+    // The outer factor is a parameter shaped [1, m, n] for the batched product.
+    guard tensor.shape.reduce(1, *) == shape.reduce(1, *) else { return .fail }
     let weight = weights[file]
-    guard weight != 1 && (factor == "w1" || factor == "w1_a") else {
-      return .final(Tensor<FloatType>(bfloat16SafeFrom: tensor))
-    }
-    return .final(
-      graph.withNoGrad {
+    let result: Tensor<FloatType>
+    if weight != 1 && (factor == "w1" || factor == "w1_a") {
+      result = graph.withNoGrad {
         Tensor<FloatType>(
           from: (weight * graph.variable(Tensor<Float>(from: tensor))).rawValue)
-      })
+      }
+    } else {
+      result = Tensor<FloatType>(bfloat16SafeFrom: tensor)
+    }
+    return .final(result.reshaped(format: result.format, shape: shape))
   }
 }
