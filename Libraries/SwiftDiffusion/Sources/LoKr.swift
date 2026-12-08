@@ -166,9 +166,16 @@ public enum LoKr {
   /// the engine weights that read `x`, with their output counts; a source layer applies when every
   /// weight it names is among them and its shapes fit. Returns each target's delta, [1, tokens,
   /// count].
+  ///
+  /// A target of a fused source layer gets a strided view of the layer's output, meant to be added
+  /// to the base layer's output: elementwise ops read it in place, while copying it out
+  /// (`contiguous()`) costs several times the add on Metal. `reorder`, when given, maps a branch's
+  /// output (and its row count) to the same rows in the engine's order for the targets it names,
+  /// whose views are then taken from it; it runs once per branch whatever the number of targets.
   public static func deltas(
     _ x: Model.IO, tokens: Int, inputCount: Int, layer: Int,
-    targets: [(name: String, count: Int)], configuration: LoRANetworkConfiguration
+    targets: [(name: String, count: Int)], configuration: LoRANetworkConfiguration,
+    reorder: (targets: Set<String>, apply: (Model.IO, Int) -> Model.IO)? = nil
   ) -> [String: Model.IO] {
     guard !configuration.lokr.isEmpty else { return [:] }
     let counts = [String: Int](targets.map { ($0.name, $0.count) }) { v, _ in v }
@@ -181,14 +188,17 @@ public enum LoKr {
       for factors in list {
         guard factors.inputCount == inputCount, factors.outputCount == rows else { continue }
         let y = branch(x, tokens: tokens, factors: factors, group: group)
+        let reordered: Model.IO? = reorder.flatMap { reorder in
+          names.contains(where: reorder.targets.contains) ? reorder.apply(y, rows) : nil
+        }
         var offset = 0
         for (name, count) in zip(names, sizes) {
+          let source = reorder?.targets.contains(name) == true ? reordered! : y
           let slice =
             names.count == 1
-            ? y
-            : y.reshaped(
-              [1, tokens, count], offset: [0, 0, offset], strides: [tokens * rows, rows, 1]
-            ).contiguous()
+            ? source
+            : source.reshaped(
+              [1, tokens, count], offset: [0, 0, offset], strides: [tokens * rows, rows, 1])
           offset += count
           if let existing = result[name] {
             result[name] = existing + slice

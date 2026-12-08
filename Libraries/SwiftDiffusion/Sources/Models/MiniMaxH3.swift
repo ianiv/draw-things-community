@@ -1140,17 +1140,17 @@ private func LoRAH3Attention(
   let oName = name.isEmpty ? "o" : "\(name)_o"
   let inputDeltas = LoKr.deltas(
     x, tokens: sequenceLength, inputCount: hiddenSize, layer: layerIndex,
-    targets: [(qName, 7_168), (kName, 7_168), (vName, 7_168)], configuration: configuration)
+    targets: [(qName, 7_168), (kName, 7_168), (vName, 7_168)], configuration: configuration,
+    reorder: isRoPEEnabled
+      ? ([qName, kName], { H3InterleavedRoPEOrder($0, tokens: sequenceLength, rows: $1) }) : nil)
   var qProjected = toQ(x)
   var kProjected = toK(x)
   var vProjected = scaleFactor > 1 ? toV((1 / Float(scaleFactor)) * x) : toV(x)
   if let delta = inputDeltas[qName] {
-    qProjected =
-      qProjected + (isRoPEEnabled ? H3InterleavedRoPEOrder(delta, tokens: sequenceLength) : delta)
+    qProjected = qProjected + delta
   }
   if let delta = inputDeltas[kName] {
-    kProjected =
-      kProjected + (isRoPEEnabled ? H3InterleavedRoPEOrder(delta, tokens: sequenceLength) : delta)
+    kProjected = kProjected + delta
   }
   if let delta = inputDeltas[vName] {
     vProjected = vProjected + (scaleFactor > 1 ? (1 / Float(scaleFactor)) * delta : delta)
@@ -1250,17 +1250,20 @@ private func LoRAH3Attention(
 
 /// The importer stores q and k with the first 96 dimensions of every head interleaved for
 /// `Functional.cmul` (`ModelWeightElement.interleavedDimension`), so a LoKr delta in the source's
-/// row order is reordered the same way: row 2j + h of a head comes from row 48h + j.
-private func H3InterleavedRoPEOrder(_ delta: Model.IO, tokens: Int) -> Model.IO {
-  let rotary = delta.reshaped(
-    [tokens, 56, 96], offset: [0, 0, 0], strides: [7_168, 128, 1]
-  ).contiguous().reshaped([tokens, 56, 2, 48]).transposed(2, 3).contiguous().reshaped([
-    tokens, 56, 96,
-  ])
-  let rest = delta.reshaped(
-    [tokens, 56, 32], offset: [0, 0, 96], strides: [7_168, 128, 1]
-  ).contiguous()
-  return Concat(axis: 2)(rotary, rest).reshaped([1, tokens, 7_168])
+/// row order is reordered the same way: row 2j + h of a head comes from row 48h + j. `delta` is a
+/// source layer's output, [1, tokens, rows], whose targets each start on a head; every 128 rows are
+/// reordered alike, so only the views of q and k may be taken from the result.
+///
+/// The reorder runs with the 128 rows of a head outermost, where it moves whole rows of tokens ·
+/// rows / 128 values: moving the 96 and 32 rows of every head of every token directly is far
+/// slower on Metal.
+private func H3InterleavedRoPEOrder(_ delta: Model.IO, tokens: Int, rows: Int) -> Model.IO {
+  precondition(rows % 128 == 0)
+  let count = tokens * rows / 128
+  let heads = delta.reshaped([count, 128]).transposed(0, 1).contiguous()
+  let rotary = heads.reshaped([2, 48, count]).transposed(0, 1).contiguous().reshaped([96, count])
+  let rest = heads.reshaped([32, count], offset: [96, 0], strides: [count, 1])
+  return Concat(axis: 0)(rotary, rest).transposed(0, 1).contiguous().reshaped([1, tokens, rows])
 }
 
 private func LoRAH3SwiGLU(
