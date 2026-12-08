@@ -45,14 +45,30 @@ public struct LoRALoader {
       handler(LoRALoader(stores: stores, weights: lora.map(\.weight), isLoHas: lora.map(\.isLoHa)))
     }
   }
-  /// Whether loading a model with `lora` merges any of it into the model's weights, which then
-  /// differ from the model file's and must not be cached under its name (`WeightsCache`).
-  /// LoRAs that don't run separately merge; those that do still merge their full-weight deltas
-  /// (`filesRequireMerge`, from `rank`: imported `diff` / `diff_b`), see `concatenateLoRA`.
+  /// Whether loading the model stored under `modelKey` in `modelFile` with `lora` merges any of it
+  /// into the model's weights, which then differ from the model file's and must not be cached
+  /// under its name (`WeightsCache`). LoRAs that don't run separately merge; those that do still
+  /// merge their full-weight deltas (`filesRequireMerge`, from `rank`: imported `diff` / `diff_b`),
+  /// see `concatenateLoRA`, which merges one only into the weight of the same name. `rank` lists
+  /// every such key in a file, other models' (a text encoder's `__te2__[…]`) and weights this
+  /// model doesn't have included, so only keys the model file holds under `modelKey` count.
   public static func mergesIntoWeights(
-    lora: [LoRAConfiguration], runsSeparately: Bool, filesRequireMerge: [String: Set<String>]
+    _ graph: DynamicGraph, lora: [LoRAConfiguration], runsSeparately: Bool,
+    filesRequireMerge: [String: Set<String>], modelFile: String, modelKey: String
   ) -> Bool {
-    return !lora.isEmpty && (!runsSeparately || !filesRequireMerge.isEmpty)
+    guard !lora.isEmpty else { return false }
+    guard runsSeparately else { return true }
+    let prefix = "__\(modelKey)__["
+    let deltas = filesRequireMerge.values.reduce(into: Set<String>()) { deltas, keys in
+      deltas.formUnion(keys.lazy.filter { $0.hasPrefix(prefix) })
+    }
+    guard !deltas.isEmpty else { return false }
+    // A model file that can't be opened can't be checked; count the deltas as merged.
+    var mergesDelta = true
+    graph.openStore(modelFile, flags: .readOnly) { store in
+      mergesDelta = !deltas.isDisjoint(with: store.keys)
+    }
+    return mergesDelta
   }
   // Compute the LoRA rank of all loras.
   public static func rank(

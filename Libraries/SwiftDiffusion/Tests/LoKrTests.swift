@@ -381,7 +381,7 @@ final class LoKrTests: XCTestCase {
 
   /// Follows `UNetFromNNC.compileModel` and `ModelPreloader.consumeUNet`: a model built for the
   /// same file, LoKr and weight takes over the previous model's LoKr factors instead of reading
-  /// them, and any other model reads its own.
+  /// them, if that model handed them over, and any other model reads its own.
   func testWeightsCacheHandsLoKrOverToTheSameLoRAOnly() throws {
     guard DeviceKind.GPUs.count > 0 else { throw XCTSkip("Metal GPU required") }
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -429,16 +429,28 @@ final class LoKrTests: XCTestCase {
         .toCPU().rawValue
       return (0..<rows * tokens).map { y[0, $0 / rows, $0 % rows] }
     }
-    /// One model's life: take what the cache has, read the rest, run, put it back.
+    /// One model's life: take what the cache has, read the rest, run, put it back, handing the
+    /// LoKr factors over if `handsOver`. The sampler's list holds `path`, and `refinerLoRA` for
+    /// its refiner; the model loads those the samplers keep for the base model (`.base` / `.all`),
+    /// and is keyed by them (`UNetProtocol.loRAWeightsCacheKey`).
     func run(
-      _ path: String, weight: Float, cache: WeightsCache?,
-      stale: [(key: String, value: AnyTensor)]? = nil
+      _ path: String, weight: Float, cache: WeightsCache?, handsOver: Bool = true,
+      refinerLoRA: String? = nil, stale: [(key: String, value: AnyTensor)]? = nil
     ) -> (output: [Float], handedOver: Set<String>, model: Model) {
-      let lora = [
-        LoRAConfiguration(
-          file: path, weight: weight, version: .minimaxH3Image, isLoHa: false, modifier: .none,
-          mode: .all)
-      ]
+      let samplerLoRA =
+        [
+          LoRAConfiguration(
+            file: path, weight: weight, version: .minimaxH3Image, isLoHa: false, modifier: .none,
+            mode: .all)
+        ]
+        + (refinerLoRA.map {
+          [
+            LoRAConfiguration(
+              file: $0, weight: 1, version: .minimaxH3Image, isLoHa: false, modifier: .none,
+              mode: .refiner)
+          ]
+        } ?? [])
+      let lora = samplerLoRA.filter { $0.mode == .base || $0.mode == .all }
       let loRAKey = LoRAConfiguration.weightsCacheKey(lora)
       return graph.withNoGrad {
         let model = build(shapes)
@@ -464,7 +476,7 @@ final class LoKrTests: XCTestCase {
           }
         }
         let result = output(model)
-        cache?.attach(basePath, from: model.parameters, loRAKey: loRAKey)
+        cache?.attach(basePath, from: model.parameters, loRAKey: handsOver ? loRAKey : nil)
         return (result, handedOver, model)
       }
     }
@@ -510,8 +522,24 @@ final class LoKrTests: XCTestCase {
     XCTAssertTrue(afterwards.handedOver.isEmpty)
     assertEqual(afterwards.output, freshB1, "after removal")
 
-    // LoKr factors already in a model's parameters (as a cache keeping them would put them there)
-    // are read again over them: `loadLoKr` never keeps what a parameter holds.
+    // A model that hands nothing over, as a generation's last pass, frees its factors.
+    _ = run(pathA, weight: 1, cache: cache)
+    let last = run(pathA, weight: 1, cache: cache, handsOver: false)
+    XCTAssertEqual(last.handedOver.count, 3)
+    assertEqual(last.output, freshA1, "last pass")
+    let next = run(pathA, weight: 1, cache: cache)
+    XCTAssertTrue(next.handedOver.isEmpty)
+    assertEqual(next.output, freshA1, "after the last pass")
+
+    // A refiner's LoRA in the sampler's list is not loaded into the model, so it doesn't change
+    // the key the factors are handed over by.
+    _ = run(pathA, weight: 1, cache: cache, refinerLoRA: pathB)
+    let withRefiner = run(pathA, weight: 1, cache: cache, refinerLoRA: pathB)
+    XCTAssertEqual(withRefiner.handedOver.count, 3)
+    assertEqual(withRefiner.output, freshA1, "refiner LoRA in the list")
+
+    // LoKr factors already in a model's parameters are read again over them: `loadLoKr` never
+    // keeps what a parameter holds.
     let staleFactors = graph.withNoGrad {
       run(pathA, weight: 1, cache: nil).model.parameters.detach(.GPU(0)).filter {
         WeightsCache.isLoRAParameter($0.key)
@@ -531,7 +559,8 @@ final class LoKrTests: XCTestCase {
   /// Follows `UNetFromNNC.compileModel` and `ModelPreloader.consumeUNet` for a LoKr, which always
   /// runs separately, beside a LoRA with a full-weight delta (`diff_b`), which merges even then:
   /// weights with the delta merged are never cached as the model file's, so a later run without
-  /// LoRAs reads the file's own.
+  /// LoRAs reads the file's own. Deltas for another model, or for weights this one doesn't have,
+  /// merge nothing into it and leave its weights cached.
   func testWeightsWithAMergedDeltaAreNotCached() throws {
     guard DeviceKind.GPUs.count > 0 else { throw XCTSkip("Metal GPU required") }
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -544,6 +573,7 @@ final class LoKrTests: XCTestCase {
     let basePath = directory.appendingPathComponent("base.ckpt").path
     let lokrPath = directory.appendingPathComponent("lokr.ckpt").path
     let diffPath = directory.appendingPathComponent("diff.ckpt").path
+    let otherPath = directory.appendingPathComponent("other.ckpt").path
     graph.openStore(lokrPath) { store in
       _ = writeFactors(
         store, targets: ["q"], layer: 0, rows: rows, columns: columns, outer: (4, 2),
@@ -552,6 +582,10 @@ final class LoKrTests: XCTestCase {
     let biasDelta = (0..<rows).map { _ in Float16(Float.random(in: 0.5...1, using: &generator)) }
     graph.openStore(diffPath) { store in
       store.write("__dit__[t-q-0-1]", tensor: Tensor<Float16>(biasDelta, .CPU, .C(rows)))
+    }
+    graph.openStore(otherPath) { store in
+      store.write("__te2__[t-q-0-1]", tensor: Tensor<Float16>(biasDelta, .CPU, .C(rows)))
+      store.write("__dit__[t-missing-0-1]", tensor: Tensor<Float16>(biasDelta, .CPU, .C(rows)))
     }
     let input = graph.variable(
       tensor(randomMatrix(tokens, columns, scale: 1)).reshaped(.HWC(1, tokens, columns)).toGPU(0))
@@ -581,10 +615,23 @@ final class LoKrTests: XCTestCase {
     }
     let lokrOnly = [configuration(lokrPath)]
     let lokrAndDiff = [configuration(lokrPath), configuration(diffPath)]
+    let lokrAndOther = [configuration(lokrPath), configuration(otherPath)]
     XCTAssertEqual(
       Set(
         LoRALoader.rank(graph, of: lokrAndDiff.map(\.file), modelFile: basePath)
           .filesRequireMerge.keys), [diffPath])
+    let otherRequireMerge = LoRALoader.rank(
+      graph, of: lokrAndOther.map(\.file), modelFile: basePath
+    ).filesRequireMerge
+    XCTAssertEqual(Set(otherRequireMerge.keys), [otherPath])
+    XCTAssertFalse(
+      LoRALoader.mergesIntoWeights(
+        graph, lora: lokrAndOther, runsSeparately: true, filesRequireMerge: otherRequireMerge,
+        modelFile: basePath, modelKey: "dit"))
+    XCTAssertTrue(
+      LoRALoader.mergesIntoWeights(
+        graph, lora: lokrAndOther, runsSeparately: false, filesRequireMerge: otherRequireMerge,
+        modelFile: basePath, modelKey: "dit"))
     XCTAssertTrue(
       LoRALoader.rank(graph, of: [lokrPath], modelFile: basePath).filesRequireMerge.isEmpty)
     /// One model's life: drop or take what the cache has, read the rest, run, cache it unless a
@@ -596,7 +643,8 @@ final class LoKrTests: XCTestCase {
         .filesRequireMerge
       let runsSeparately = !lokr.isEmpty
       let mergesLoRA = LoRALoader.mergesIntoWeights(
-        lora: lora, runsSeparately: runsSeparately, filesRequireMerge: filesRequireMerge)
+        graph, lora: lora, runsSeparately: runsSeparately, filesRequireMerge: filesRequireMerge,
+        modelFile: basePath, modelKey: "dit")
       return graph.withNoGrad {
         let model = build(runsSeparately ? lokr : nil)
         model.compile(inputs: input)
@@ -622,8 +670,7 @@ final class LoKrTests: XCTestCase {
         let y = DynamicGraph.Tensor<Float>(from: model(inputs: input)[0].as(of: Float16.self))
           .toCPU().rawValue
         if !mergesLoRA {
-          cache?.attach(
-            basePath, from: model.parameters, loRAKey: LoRAConfiguration.weightsCacheKey(lora))
+          cache?.attach(basePath, from: model.parameters)
         }
         return (0..<rows * tokens).map { y[0, $0 / rows, $0 % rows] }
       }
@@ -655,5 +702,9 @@ final class LoKrTests: XCTestCase {
     assertEqual(run(lokrOnly, cache: cache), freshLoKr, "LoKr")
     XCTAssertNotNil(cache[basePath])
     assertEqual(run([], cache: cache), plain, "plain after LoKr")
+
+    assertEqual(run(lokrAndOther, cache: cache), freshLoKr, "other model's deltas")
+    XCTAssertNotNil(cache[basePath], "weights merging nothing not cached")
+    assertEqual(run([], cache: cache), plain, "plain after other model's deltas")
   }
 }

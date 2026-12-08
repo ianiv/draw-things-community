@@ -17,6 +17,7 @@ public struct UNetFromCoreML<FloatType: TensorNumeric & BinaryFloatingPoint>: UN
   public var isLoaded: Bool { unetChunk1 != nil && unetChunk2 != nil }
   public let didRunLoRASeparately: Bool = false
   public private(set) var didMergeLoRA: Bool = false
+  public let loRAWeightsCacheKey: String = ""
   public func unloadResources() {
     unetChunk1?.unloadResources()
     unetChunk2?.unloadResources()

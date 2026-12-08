@@ -1409,10 +1409,14 @@ extension ModelPreloader {
     }
     return [unet]
   }
+  /// Takes the UNet back after sampling: keeps it when preloading, otherwise caches its weights
+  /// (`WeightsCache.attach`) unless a LoRA was merged into them. With `handsOverLoRA`, a LoRA it
+  /// ran separately is handed over to the next UNet built for the same weights and LoRAs instead
+  /// of being freed; pass it only when another pass of the same generation builds one next.
   func consumeUNet(
     _ x: Result<SamplerOutput<FloatType, UNetWrapper<FloatType>>, Error>,
     sampler: any Sampler<FloatType, UNetWrapper<FloatType>>, scale: DeviceCapability.Scale,
-    tokenLengthUncond: Int, tokenLengthCond: Int
+    tokenLengthUncond: Int, tokenLengthCond: Int, handsOverLoRA: Bool = false
   ) throws
     -> DynamicGraph.Tensor<FloatType>
   {
@@ -1461,7 +1465,7 @@ extension ModelPreloader {
       if let unet = unet, !unet.didMergeLoRA, let model = unet.model {
         weightsCache.attach(
           sampler.filePath + sampler.suffix, from: model.parameters,
-          loRAKey: LoRAConfiguration.weightsCacheKey(sampler.lora))
+          loRAKey: handsOverLoRA ? unet.loRAWeightsCacheKey : nil)
       }
       return try x.get().x
     case .kandinsky21, .pixart, .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .v1, .v2,

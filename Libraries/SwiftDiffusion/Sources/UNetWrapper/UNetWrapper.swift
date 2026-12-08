@@ -55,6 +55,17 @@ public struct UNetWrapper<FloatType: TensorNumeric & BinaryFloatingPoint>: UNetP
       return unetFromNNC.didMergeLoRA
     #endif
   }
+  public var loRAWeightsCacheKey: String {
+    #if !os(Linux)
+      if preferCoreML {
+        return unetFromCoreML.loRAWeightsCacheKey
+      } else {
+        return unetFromNNC.loRAWeightsCacheKey
+      }
+    #else
+      return unetFromNNC.loRAWeightsCacheKey
+    #endif
+  }
   public func unloadResources() {
     unetFromNNC.unloadResources()
     #if !os(Linux)

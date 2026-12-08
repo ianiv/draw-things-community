@@ -5572,7 +5572,8 @@ extension LocalImageGenerator {
       }
       // `emptyPictureSteps`: the first steps run on the empty-picture encoding, the rest continue
       // from where they stopped on the plain prompt. The UNet is built for one text length, so each
-      // part gets its own (the preloader lets go of the first before loading the second).
+      // part gets its own (the preloader lets go of the first before loading the second), and the
+      // first hands its separately run LoRA to the second, which builds a UNet only if steps remain.
       var firstPassX_T = x_T
       var firstPassStartStep = 0
       if let emptyPicture = emptyPicture {
@@ -5607,7 +5608,8 @@ extension LocalImageGenerator {
                 feedback(.sampling(step), signposts, tensor)
               }, sampler: sampler, scale: firstPassScale,
               tokenLengthUncond: emptyPicture.tokenLengthUncond,
-              tokenLengthCond: emptyPicture.tokenLengthCond)
+              tokenLengthCond: emptyPicture.tokenLengthCond,
+              handsOverLoRA: split < sampling.steps)
         else {
           return (nil, nil, 1)
         }

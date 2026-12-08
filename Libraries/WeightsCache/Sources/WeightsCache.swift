@@ -36,7 +36,8 @@ public final class WeightsCache {
   /// for the next model built for the same weights and LoRAs (MiniMax H3 Image's Empty Picture
   /// Steps build a second model for the same generation). They are never cached with the weights:
   /// those are keyed by model file alone, while LoRA tensors depend on each LoRA's file and weight.
-  /// The generator removes them when a generation ends (`removeLoRAHandover`), so none outlive it.
+  /// Nothing here counts toward `maxTotalCacheSize`, so they are only handed over when such a model
+  /// follows, and the generator removes them when a generation ends (`removeLoRAHandover`).
   private var loRAHandover:
     (file: String, loRAKey: String, weights: [(key: String, value: AnyTensor)])? = nil
   private var timestamp: Int64
@@ -208,10 +209,11 @@ extension WeightsCache {
     return names.subtracting(weights.map(\.key))
   }
 
-  /// Caches the model's weights under `file`, without its LoRA parameters. With a `loRAKey`
-  /// (`LoRAConfiguration.weightsCacheKey`) on a unified memory device, those are handed over to
-  /// the next `detachLoRA` for the same file and key instead of being freed; moving them costs
-  /// nothing there, while a discrete GPU would have to copy them out.
+  /// Caches the model's weights under `file`, without its LoRA parameters, which are freed. With a
+  /// `loRAKey` (`LoRAConfiguration.weightsCacheKey`) on a unified memory device, they are handed
+  /// over to the next `detachLoRA` for the same file and key instead; moving them costs nothing
+  /// there, while a discrete GPU would have to copy them out. Pass one only when the next model
+  /// built can take them: until then they stay resident outside the cache's size limit.
   public func attach(
     _ file: String, from parameters: @autoclosure () -> Model.Parameters, loRAKey: String? = nil
   ) {

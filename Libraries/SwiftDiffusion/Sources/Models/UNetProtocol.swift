@@ -66,6 +66,9 @@ public protocol UNetProtocol {
   /// Whether the last `compileModel` merged a LoRA into the weights
   /// (`LoRALoader.mergesIntoWeights`), which then must not be cached as the model file's.
   var didMergeLoRA: Bool { get }
+  /// `LoRAConfiguration.weightsCacheKey` of the LoRAs the last `compileModel` loaded, after its own
+  /// filtering, which `WeightsCache.attach` and `detachLoRA` match a LoRA hand-over by.
+  var loRAWeightsCacheKey: String { get }
   mutating func compileModel(
     filePath: String, externalOnDemand: Bool, deviceProperties: DeviceProperties,
     version: ModelVersion,
@@ -668,6 +671,7 @@ public struct UNetFromNNC<FloatType: TensorNumeric & BinaryFloatingPoint>: UNetP
   public var isLoaded: Bool { unet != nil }
   public private(set) var didRunLoRASeparately: Bool = false
   public private(set) var didMergeLoRA: Bool = false
+  public private(set) var loRAWeightsCacheKey: String = ""
   public func unloadResources() {}
 }
 
@@ -771,7 +775,6 @@ extension UNetFromNNC {
     let tileScaleFactor: Int
     let graph = xT.graph
     var unet: ModelBuilderOrModel
-    let loRAKey = LoRAConfiguration.weightsCacheKey(lora)
     let lora = Array(
       (OrderedDictionary<String, LoRAConfiguration>(
         lora.filter({ $0.version == version }).map {
@@ -784,6 +787,8 @@ extension UNetFromNNC {
       })
       .values
     ).filter { $0.weight != 0 }
+    let loRAKey = LoRAConfiguration.weightsCacheKey(lora)
+    loRAWeightsCacheKey = loRAKey
     let (rankOfLoRA, filesRequireMerge) = LoRALoader.rank(
       graph, of: lora.map { $0.file }, modelFile: filePath)
     let isLoHa = lora.contains { $0.isLoHa }
@@ -2506,7 +2511,8 @@ extension UNetFromNNC {
     let mergesLoRA =
       version != .kandinsky21
       && LoRALoader.mergesIntoWeights(
-        lora: lora, runsSeparately: didRunLoRASeparately, filesRequireMerge: filesRequireMerge)
+        graph, lora: lora, runsSeparately: didRunLoRASeparately,
+        filesRequireMerge: filesRequireMerge, modelFile: filePath, modelKey: modelKey)
     didMergeLoRA = mergesLoRA
     if mergesLoRA {
       _ = weightsCache.remove(at: weightsCacheKey)
