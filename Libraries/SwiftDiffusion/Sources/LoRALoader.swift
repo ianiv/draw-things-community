@@ -140,7 +140,7 @@ public struct LoRALoader {
   var stores: [(file: String, DynamicGraph.Store)]
   var weights: [Float]
   var isLoHas: [Bool]
-  private let keys: [Set<String>]
+  let keys: [Set<String>]
   init(stores: [(file: String, DynamicGraph.Store)], weights: [Float], isLoHas: [Bool]) {
     self.stores = stores
     self.weights = weights

@@ -6,9 +6,10 @@ import NNC
 /// A · B. `LoRAImporter` folds alpha / rank and the import scale into W1 (or its A), so the only
 /// scale left at load is the LoRA weight.
 ///
-/// LoKr is never merged: the deltas are full rank, so merging would turn every adapted weight of
-/// a quantized model back into 16-bit. It runs as a branch beside the base layer instead
-/// (`LoKr.branch`), which never forms ΔW.
+/// LoKr is never merged at load: the deltas are full rank, so merging would turn every adapted
+/// weight of a quantized model back into 16-bit. It runs as a branch beside the base layer instead
+/// (`LoKr.branch`), which never forms ΔW. `LoRALoader.loKrDelta` forms it, for writing a model
+/// with the LoKr merged into its weights.
 public struct LoKrFactors: Equatable {
   public var file: Int
   public var outerRows: Int
@@ -237,5 +238,98 @@ extension LoRALoader {
       result = Tensor<FloatType>(bfloat16SafeFrom: tensor)
     }
     return .final(result.reshaped(format: result.format, shape: shape))
+  }
+}
+
+extension LoRALoader {
+  /// The dense LoKr delta for the model weight `name` (`__<prefix>__[t-<target>-<layer>-0]`,
+  /// `shape` [rows, columns]): the sum over every LoKr source layer of every file that feeds
+  /// `target` at that layer of the file's weight times its rows of kron(W1, W2), in FP32, or nil
+  /// when none does. It equals what `LoKr.deltas` adds to the weight's output at run time, so a
+  /// model whose weight is `W + delta` runs as the base model with the LoKrs beside it.
+  ///
+  /// A fused source layer's rows are split among its targets in order (as `LoKr.deltas` does),
+  /// so the row counts of the other weights it names are needed: `rows` gives them by their model
+  /// key. A source layer whose factor shapes don't fit is skipped, as at run time. MiniMax H3's
+  /// main-block q and k take the RoPE row order (`MiniMaxH3InterleavedRoPERowOrder`), which the
+  /// runtime applies to their branch outputs; the token refiner's (`refiner_q`, `refiner_k`)
+  /// have no rotary embedding and keep the source's order.
+  public func loKrDelta(
+    _ graph: DynamicGraph, name: String, shape: TensorShape, rows: (String) -> Int?
+  ) -> Tensor<Float>? {
+    guard shape.count == 2, name.hasPrefix("__"), name.hasSuffix("]"),
+      let open = name.range(of: "__[t-")
+    else { return nil }
+    let modelPrefix = String(name[name.index(name.startIndex, offsetBy: 2)..<open.lowerBound])
+    let parts = name[open.upperBound..<name.index(before: name.endIndex)].components(
+      separatedBy: "-")
+    guard parts.count == 3, parts[2] == "0", let layer = Int(parts[1]) else { return nil }
+    let target = parts[0]
+    let head = "__\(modelPrefix)__[lokr~"
+    let count = shape[0]
+    let columns = shape[1]
+    func modelKey(_ target: String) -> String {
+      return "__\(modelPrefix)__[t-\(target)-\(layer)-0]"
+    }
+    var sum: DynamicGraph.Tensor<Float>? = nil
+    graph.withNoGrad {
+      for (file, keys) in self.keys.enumerated() {
+        var groups = Set<String>()
+        for key in keys where key.hasPrefix(head) {
+          guard let end = key.firstIndex(of: "]") else { continue }
+          groups.insert(String(key[key.index(key.startIndex, offsetBy: head.count)..<end]))
+        }
+        let store = stores[file].1
+        for group in groups.sorted() {
+          guard let (targets, groupLayer) = LoKr.parseGroupKey(group), groupLayer == layer,
+            let index = targets.firstIndex(of: target)
+          else { continue }
+          let sizes = targets.map { $0 == target ? count : rows(modelKey($0)) }
+          guard sizes.allSatisfy({ $0 != nil }) else { continue }
+          let offset = sizes[..<index].reduce(0) { $0 + $1! }
+          let total = sizes.reduce(0) { $0 + $1! }
+          func read(_ factor: String) -> DynamicGraph.Tensor<Float>? {
+            guard
+              let tensor = store.read(
+                "\(head)\(group)]__\(factor)__", kind: .CPU,
+                codec: [.q6p, .q8p, .ezm7, .externalData]),
+              tensor.shape.count == 2
+            else { return nil }
+            return graph.variable(Tensor<Float>(from: tensor).toGPU(0))
+          }
+          func factor(_ name: String) -> DynamicGraph.Tensor<Float>? {
+            if let full = read(name) { return full }
+            guard let a = read(name + "_a"), let b = read(name + "_b"), a.shape[1] == b.shape[0]
+            else { return nil }
+            return a * b
+          }
+          guard let w1 = factor("w1"), let w2 = factor("w2") else { continue }
+          let (m, n) = (w1.shape[0], w1.shape[1])
+          let (p, q) = (w2.shape[0], w2.shape[1])
+          guard m * p == total, n * q == columns else { continue }
+          // Row i · p + k, column j · q + l of the product is W1[i, j] · W2[k, l].
+          let product = (w1.reshaped(.NCHW(m, 1, n, 1)) .* w2.reshaped(.NCHW(1, p, 1, q)))
+            .reshaped(.NC(total, columns)).rawValue.toCPU()
+          let order: [Int]? =
+            (target == "q" || target == "k") && count % 128 == 0
+            ? MiniMaxH3InterleavedRoPERowOrder(rows: count) : nil
+          var slice = Tensor<Float>(.CPU, .NC(count, columns))
+          product.withUnsafeBytes { source in
+            slice.withUnsafeMutableBytes { destination in
+              let rowBytes = columns * MemoryLayout<Float>.size
+              for row in 0..<count {
+                memcpy(
+                  destination.baseAddress! + row * rowBytes,
+                  source.baseAddress! + (offset + (order?[row] ?? row)) * rowBytes, rowBytes)
+              }
+            }
+          }
+          let delta = graph.variable(slice.toGPU(0))
+          let weighted = weights[file] * delta
+          sum = sum.map { Functional.add(left: $0, right: weighted) } ?? weighted
+        }
+      }
+    }
+    return sum?.rawValue.toCPU()
   }
 }

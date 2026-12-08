@@ -208,6 +208,144 @@ final class LoKrTests: XCTestCase {
     }
   }
 
+  /// `interleaved` for any number of heads.
+  private func interleavedHeads(_ matrix: [[Float]]) -> [[Float]] {
+    var result = matrix
+    for head in 0..<(matrix.count / 128) {
+      for j in 0..<48 {
+        for h in 0..<2 {
+          result[head * 128 + 2 * j + h] = matrix[head * 128 + 48 * h + j]
+        }
+      }
+    }
+    return result
+  }
+
+  func testRoPERowOrderMatchesRuntimeReorder() throws {
+    guard DeviceKind.GPUs.count > 0 else { throw XCTSkip("Metal GPU required") }
+    let graph = DynamicGraph()
+    let tokens = 3
+    let rows = 256
+    let x = Input()
+    let model = Model([x], [H3InterleavedRoPEOrder(x, tokens: tokens, rows: rows)])
+    let values = randomMatrix(tokens, rows, scale: 1)
+    let input = graph.variable(
+      Tensor<Float>(values.flatMap { $0 }, .CPU, .HWC(1, tokens, rows)).toGPU(0))
+    let output: Tensor<Float> = graph.withNoGrad {
+      model.compile(inputs: input)
+      return model(inputs: input)[0].as(of: Float.self).toCPU().rawValue
+    }
+    let order = MiniMaxH3InterleavedRoPERowOrder(rows: rows)
+    XCTAssertEqual(Set(order), Set(0..<rows))
+    for t in 0..<tokens {
+      for r in 0..<rows {
+        XCTAssertEqual(output[0, t, r], values[t][order[r]], "token \(t) row \(r)")
+      }
+    }
+    // The same order `interleaved` applies to weight rows.
+    let identity = (0..<rows).map { [Float($0)] }
+    XCTAssertEqual(interleavedHeads(identity).map { Int($0[0]) }, order)
+  }
+
+  /// `loKrDelta` against Kronecker products made in Swift: fused and single source layers, full
+  /// and low-rank factors, two files at different weights summed, the RoPE row order on q and k
+  /// only, and nothing for weights no LoKr feeds.
+  func testLoKrDeltaMatchesKroneckerProduct() throws {
+    guard DeviceKind.GPUs.count > 0 else { throw XCTSkip("Metal GPU required") }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let graph = DynamicGraph()
+    let columns = 12
+    let counts = [
+      "q": 256, "k": 256, "v": 256, "gate": 96, "up": 96, "refiner_q": 256, "refiner_k": 256,
+      "refiner_v": 256,
+    ]
+    let pathA = directory.appendingPathComponent("a.ckpt").path
+    let pathB = directory.appendingPathComponent("b.ckpt").path
+    var expected = [String: [[Float]]]()
+    func add(_ weight: Float, _ targets: [String], _ factors: Factors) {
+      let delta = kronecker(factors.w1, factors.w2)
+      var offset = 0
+      for target in targets {
+        let count = counts[target]!
+        var slice = Array(delta[offset..<(offset + count)])
+        offset += count
+        if target == "q" || target == "k" { slice = interleavedHeads(slice) }
+        let old =
+          expected[target]
+          ?? [[Float]](repeating: [Float](repeating: 0, count: columns), count: count)
+        expected[target] = zip(old, slice).map { zip($0, $1).map { $0 + weight * $1 } }
+      }
+    }
+    let (weightA, weightB): (Float, Float) = (0.7, -0.5)
+    graph.openStore(pathA) { store in
+      add(
+        weightA, ["q", "k", "v"],
+        writeFactors(
+          store, targets: ["q", "k", "v"], layer: 2, rows: 768, columns: columns, outer: (8, 3),
+          outerRank: nil, innerRank: 3))
+      add(
+        weightA, ["gate", "up"],
+        writeFactors(
+          store, targets: ["gate", "up"], layer: 2, rows: 192, columns: columns, outer: (4, 2),
+          outerRank: 2, innerRank: nil))
+      add(
+        weightA, ["refiner_q", "refiner_k", "refiner_v"],
+        writeFactors(
+          store, targets: ["refiner_q", "refiner_k", "refiner_v"], layer: 2, rows: 768,
+          columns: columns, outer: (6, 4), outerRank: nil, innerRank: nil))
+      // Another layer's, which layer 2 mustn't take.
+      _ = writeFactors(
+        store, targets: ["q"], layer: 3, rows: 256, columns: columns, outer: (2, 2),
+        outerRank: nil, innerRank: nil)
+    }
+    graph.openStore(pathB) { store in
+      add(
+        weightB, ["q"],
+        writeFactors(
+          store, targets: ["q"], layer: 2, rows: 256, columns: columns, outer: (16, 4),
+          outerRank: 3, innerRank: 2))
+    }
+    let lora = [(pathA, weightA), (pathB, weightB)].map {
+      LoRAConfiguration(
+        file: $0.0, weight: $0.1, version: .minimaxH3Image, isLoHa: false, modifier: .none,
+        mode: .all)
+    }
+    LoRALoader.openStore(graph, lora: lora) { loader in
+      func rows(_ key: String) -> Int? {
+        let parts = key.components(separatedBy: "-")
+        return parts.count == 4 ? counts[String(parts[1])] : nil
+      }
+      for (target, count) in counts {
+        let name = "__dit__[t-\(target)-2-0]"
+        guard
+          let delta = loader.loKrDelta(
+            graph, name: name, shape: [count, columns], rows: rows)
+        else {
+          XCTFail("no delta for \(name)")
+          continue
+        }
+        XCTAssertEqual(delta.shape, [count, columns])
+        let reference = expected[target]!
+        var error: Float = 0
+        var magnitude: Float = 0
+        for r in 0..<count {
+          for c in 0..<columns {
+            error += (delta[r, c] - reference[r][c]) * (delta[r, c] - reference[r][c])
+            magnitude += reference[r][c] * reference[r][c]
+          }
+        }
+        XCTAssertGreaterThan(magnitude, 0, target)
+        XCTAssertLessThan((error / magnitude).squareRoot(), 1e-5, target)
+      }
+      XCTAssertNil(loader.loKrDelta(graph, name: "__dit__[t-o-2-0]", shape: [8, 12], rows: rows))
+      XCTAssertNil(loader.loKrDelta(graph, name: "__dit__[t-q-2-1]", shape: [256], rows: rows))
+      XCTAssertNil(
+        loader.loKrDelta(graph, name: "__dit__[t-q-2-0]", shape: [256, 10], rows: rows))
+    }
+  }
+
   func testMiniMaxH3BranchMatchesMergedDelta() throws {
     guard DeviceKind.GPUs.count > 0 else { throw XCTSkip("Metal GPU required") }
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -351,8 +489,56 @@ final class LoKrTests: XCTestCase {
           }
         }
       }
+      /// The base model with the LoKr merged into its weights by `loKrDelta`, as a merged model
+      /// file has it.
+      func runMergedFromLoKr() -> [Tensor<Float>] {
+        let lora = [
+          LoRAConfiguration(
+            file: loKrPath, weight: weight, version: .minimaxH3Image, isLoHa: false,
+            modifier: .none, mode: .all)
+        ]
+        return graph.withNoGrad {
+          let model = build(nil)
+          model.compile(inputs: inputs)
+          graph.openStore(basePath, flags: .readOnly) { store in
+            LoRALoader.openStore(graph, lora: lora) { loader in
+              store.read("dit", model: model) { name, dataType, _, shape in
+                guard
+                  let delta = loader.loKrDelta(
+                    graph, name: name, shape: shape, rows: { store.read(like: $0)?.shape[0] }),
+                  let base = store.read(name, kind: .CPU)
+                else { return .continue(name) }
+                let sum = Functional.add(
+                  left: graph.variable(Tensor<Float>(from: base)).toGPU(0),
+                  right: graph.variable(delta.toGPU(0)))
+                XCTAssertEqual(dataType, .Float16)
+                return .final(Tensor<Float16>(from: sum.rawValue.toCPU()))
+              }
+            }
+          }
+          return model(inputs: inputs[0], Array(inputs.dropFirst())).map {
+            DynamicGraph.Tensor<Float>(from: $0).toCPU().rawValue
+          }
+        }
+      }
       let merged = run(separate: false)
       let separate = run(separate: true)
+      let mergedFromLoKr = runMergedFromLoKr()
+      XCTAssertEqual(mergedFromLoKr.count, separate.count)
+      var loKrError = 0.0
+      var loKrChanged = 0.0
+      for ((a, b), baseline) in zip(zip(mergedFromLoKr, separate), baseline) {
+        let count = a.shape.reduce(1, *)
+        let a = a.reshaped(.C(count))
+        let b = b.reshaped(.C(count))
+        let baseline = baseline.reshaped(.C(count))
+        for i in 0..<count {
+          loKrError += Double((a[i] - b[i]) * (a[i] - b[i]))
+          loKrChanged += Double((a[i] - baseline[i]) * (a[i] - baseline[i]))
+        }
+      }
+      // A model file with the LoKr merged by `loKrDelta` runs as the LoKr beside the base does.
+      XCTAssertLessThan((loKrError / loKrChanged).squareRoot(), 0.02, "fixed: \(fixed)")
       XCTAssertEqual(merged.count, separate.count)
       var error = 0.0
       var magnitude = 0.0

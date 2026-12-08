@@ -1248,6 +1248,18 @@ private func LoRAH3Attention(
   return (mapper, Model([x], [projected]))
 }
 
+/// The rows of `H3InterleavedRoPEOrder`'s output for `rows` rows (a multiple of 128, every 128
+/// a head): element r is the source row that lands at r. Row 2j + h of a head comes from row
+/// 48h + j for j < 48; rows 96 to 127 stay.
+public func MiniMaxH3InterleavedRoPERowOrder(rows: Int) -> [Int] {
+  precondition(rows % 128 == 0)
+  return (0..<rows).map { row in
+    let (head, d) = (row / 128, row % 128)
+    guard d < 96 else { return row }
+    return head * 128 + 48 * (d % 2) + d / 2
+  }
+}
+
 /// The importer stores q and k with the first 96 dimensions of every head interleaved for
 /// `Functional.cmul` (`ModelWeightElement.interleavedDimension`), so a LoKr delta in the source's
 /// row order is reordered the same way: row 2j + h of a head comes from row 48h + j. `delta` is a
@@ -1257,7 +1269,7 @@ private func LoRAH3Attention(
 /// The reorder runs with the 128 rows of a head outermost, where it moves whole rows of tokens ·
 /// rows / 128 values: moving the 96 and 32 rows of every head of every token directly is far
 /// slower on Metal.
-private func H3InterleavedRoPEOrder(_ delta: Model.IO, tokens: Int, rows: Int) -> Model.IO {
+func H3InterleavedRoPEOrder(_ delta: Model.IO, tokens: Int, rows: Int) -> Model.IO {
   precondition(rows % 128 == 0)
   let count = tokens * rows / 128
   let heads = delta.reshaped([count, 128]).transposed(0, 1).contiguous()
