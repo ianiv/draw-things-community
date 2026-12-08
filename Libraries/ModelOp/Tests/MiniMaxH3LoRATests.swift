@@ -78,6 +78,114 @@ final class MiniMaxH3LoRATests: XCTestCase {
     try file.write(to: url)
   }
 
+  private func writeSafeTensors(to url: URL, _ tensors: [(String, [Int], [Float])]) throws {
+    var header = [String: Any]()
+    var data = Data()
+    for (key, shape, values) in tensors {
+      precondition(shape.reduce(1, *) == values.count)
+      let start = data.count
+      values.withUnsafeBytes { data.append(contentsOf: $0) }
+      header[key] = ["dtype": "F32", "shape": shape, "data_offsets": [start, data.count]]
+    }
+    var json = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys])
+    while json.count % 8 != 0 { json.append(0x20) }
+    var length = UInt64(json.count).littleEndian
+    var file = withUnsafeBytes(of: &length) { Data($0) }
+    file.append(json)
+    file.append(data)
+    try file.write(to: url)
+  }
+
+  func testLoKrImportKeepsFactorsPerSourceLayer() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let previousUrls = ModelZoo.externalUrls
+    let previousPreference = ModelZoo.isExternalUrlsPreferred
+    ModelZoo.isExternalUrlsPreferred = true
+    ModelZoo.externalUrls = [directory]
+    defer {
+      ModelZoo.externalUrls = previousUrls
+      ModelZoo.isExternalUrlsPreferred = previousPreference
+      try? FileManager.default.removeItem(at: directory)
+    }
+    func values(_ count: Int, _ base: Float) -> [Float] {
+      (0..<count).map { base + Float($0 % 7) / 64 }
+    }
+    let source = directory.appendingPathComponent("lokr.safetensors")
+    // ComfyUI's fused layers, LyCORIS's underscored diffusers names, a refiner layer, and a
+    // convolution-style factor that MiniMax H3 has no layer for.
+    try writeSafeTensors(
+      to: source,
+      [
+        ("diffusion_model.blocks.0.attn.qkv_proj.lokr_w1", [4, 4], values(16, 1)),
+        ("diffusion_model.blocks.0.attn.qkv_proj.lokr_w2_a", [5_376, 2], values(10_752, 0.5)),
+        ("diffusion_model.blocks.0.attn.qkv_proj.lokr_w2_b", [2, 1_344], values(2_688, 0.25)),
+        ("diffusion_model.blocks.0.attn.qkv_proj.alpha", [], [1]),
+        ("diffusion_model.blocks.0.mlp.fc1.lokr_w1", [8, 8], values(64, 2)),
+        ("diffusion_model.blocks.0.mlp.fc1.lokr_w2", [3_584, 672], values(2_408_448, 0.125)),
+        ("diffusion_model.blocks.0.mlp.fc1.alpha", [], [16]),
+        ("lycoris_transformer_blocks_1_attn_to_q.lokr_w1_a", [4, 1], values(4, 3)),
+        ("lycoris_transformer_blocks_1_attn_to_q.lokr_w1_b", [1, 4], values(4, 0.5)),
+        ("lycoris_transformer_blocks_1_attn_to_q.lokr_w2", [1_792, 1_344], values(2_408_448, 0.1)),
+        ("lycoris_transformer_blocks_1_attn_to_q.alpha", [], [2]),
+        ("diffusion_model.token_refiner.blocks.0.attn.out_proj.lokr_w1", [8, 8], values(64, 1)),
+        (
+          "diffusion_model.token_refiner.blocks.0.attn.out_proj.lokr_w2", [672, 896],
+          values(602_112, 0.1)
+        ),
+        ("diffusion_model.blocks.2.attn.out_proj.lokr_w1", [8, 8], values(64, 1)),
+        ("diffusion_model.blocks.2.attn.out_proj.lokr_w2", [672, 896], values(602_112, 0.1)),
+        ("diffusion_model.blocks.2.attn.out_proj.lokr_t2", [672, 896], values(602_112, 0.1)),
+      ])
+    let graph = DynamicGraph()
+    for forceVersion in [nil, ModelVersion.minimaxH3Image] {
+      let filename = "\(forceVersion?.rawValue ?? "minimax_h3")-lokr.ckpt"
+      let (version, embedding, _, loHa) = try LoRAImporter.import(
+        downloadedFile: source.path, name: "LoKr test", filename: filename, scaleFactor: 1,
+        forceVersion: forceVersion, progress: { _ in })
+      XCTAssertEqual(version, forceVersion ?? .minimaxH3)
+      XCTAssertFalse(embedding)
+      XCTAssertFalse(loHa)
+      let path = directory.appendingPathComponent(filename).path
+      var tensors = [String: Tensor<Float>]()
+      graph.openStore(path, flags: .readOnly) { store in
+        for key in store.keys {
+          tensors[key] = store.read(key).map { Tensor<Float>(from: $0) }
+        }
+      }
+      XCTAssertEqual(
+        Set(tensors.keys),
+        [
+          "__dit__[lokr~q+k+v~0]__w1__", "__dit__[lokr~q+k+v~0]__w2_a__",
+          "__dit__[lokr~q+k+v~0]__w2_b__",
+          "__dit__[lokr~gate+up~0]__w1__", "__dit__[lokr~gate+up~0]__w2__",
+          "__dit__[lokr~q~1]__w1_a__", "__dit__[lokr~q~1]__w1_b__", "__dit__[lokr~q~1]__w2__",
+          "__dit__[lokr~refiner_o~0]__w1__", "__dit__[lokr~refiner_o~0]__w2__",
+        ])
+      // alpha / rank goes on the outer factor; with both factors full there is no rank, so no
+      // alpha either.
+      let qkv = try XCTUnwrap(tensors["__dit__[lokr~q+k+v~0]__w1__"])
+      XCTAssertEqual(qkv[1, 2], (1 + 6 / 64) * 0.5, accuracy: 1e-2)
+      let fc1 = try XCTUnwrap(tensors["__dit__[lokr~gate+up~0]__w1__"])
+      XCTAssertEqual(fc1[0, 3], 2 + 3 / 64, accuracy: 1e-2)
+      let q = try XCTUnwrap(tensors["__dit__[lokr~q~1]__w1_a__"])
+      XCTAssertEqual(q[2, 0], (3 + 2 / 64) * 2, accuracy: 1e-2)
+      let qInner = try XCTUnwrap(tensors["__dit__[lokr~q~1]__w2__"])
+      XCTAssertEqual(qInner[0, 5], 0.1 + 5 / 64, accuracy: 1e-2)
+      let factors = LoKr.factors(graph, of: [path])
+      XCTAssertEqual(
+        factors["q+k+v~0"],
+        [
+          LoKrFactors(
+            file: 0, outerRows: 4, outerColumns: 4, innerRows: 5_376, innerColumns: 1_344,
+            innerRank: 2)
+        ])
+      XCTAssertEqual(factors["gate+up~0"]?.first?.outputCount, 28_672)
+      XCTAssertEqual(factors["q~1"]?.first?.outerRank, 1)
+      XCTAssertEqual(factors["refiner_o~0"]?.first?.inputCount, 7_168)
+    }
+  }
+
   func testFusedAndUnfusedImportPreserveUpdatesAndPartialRotary() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

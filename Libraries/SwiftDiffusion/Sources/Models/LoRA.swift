@@ -10,6 +10,8 @@ public struct LoRANetworkConfiguration {
   public var gradientCheckpointingTransformerLayer: Bool
   public var keys: [String]?
   public var orthonormalDown: Bool
+  /// LoKr layers to run beside the base layers, keyed by `LoKr.groupKey`; see `LoKr.deltas`.
+  public var lokr: [String: [LoKrFactors]] = [:]
   public init(
     rank: Int, scale: Float, highPrecision: Bool, testing: Bool = true,
     gradientCheckpointingFeedForward: Bool = false,

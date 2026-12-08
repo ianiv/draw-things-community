@@ -1061,7 +1061,8 @@ public func MiniMaxH3(
   if !hasAudio {
     // Every head is evaluated (a small projection next to the blocks); the selector then keeps
     // the first head plus the weighted offsets of the heads this step spans.
-    projected = (projected.reshaped([videoLength, heads, 96])
+    projected =
+      (projected.reshaped([videoLength, heads, 96])
       .* headSelector.reshaped([1, heads, 1]).to(.Float32)).reduced(.sum, axis: [1])
   }
   let projectedVideo = -projected.reshaped([
@@ -1133,9 +1134,27 @@ private func LoRAH3Attention(
     epsilon: 1e-5, axis: [3], name: name.isEmpty ? "norm_k" : "\(name)_norm_k")
   normQ.startIndex = startIndex
   normK.startIndex = startIndex
-  let qProjected = toQ(x)
-  let kProjected = toK(x)
-  let vProjected = scaleFactor > 1 ? toV((1 / Float(scaleFactor)) * x) : toV(x)
+  let qName = name.isEmpty ? "q" : "\(name)_q"
+  let kName = name.isEmpty ? "k" : "\(name)_k"
+  let vName = name.isEmpty ? "v" : "\(name)_v"
+  let oName = name.isEmpty ? "o" : "\(name)_o"
+  let inputDeltas = LoKr.deltas(
+    x, tokens: sequenceLength, inputCount: hiddenSize, layer: layerIndex,
+    targets: [(qName, 7_168), (kName, 7_168), (vName, 7_168)], configuration: configuration)
+  var qProjected = toQ(x)
+  var kProjected = toK(x)
+  var vProjected = scaleFactor > 1 ? toV((1 / Float(scaleFactor)) * x) : toV(x)
+  if let delta = inputDeltas[qName] {
+    qProjected =
+      qProjected + (isRoPEEnabled ? H3InterleavedRoPEOrder(delta, tokens: sequenceLength) : delta)
+  }
+  if let delta = inputDeltas[kName] {
+    kProjected =
+      kProjected + (isRoPEEnabled ? H3InterleavedRoPEOrder(delta, tokens: sequenceLength) : delta)
+  }
+  if let delta = inputDeltas[vName] {
+    vProjected = vProjected + (scaleFactor > 1 ? (1 / Float(scaleFactor)) * delta : delta)
+  }
   var q = normQ(
     qProjected.reshaped(.NHWC(1, sequenceLength, 56, 128)))
   var k = normK(
@@ -1176,12 +1195,19 @@ private func LoRAH3Attention(
   let attended = attentionOutput.reshaped([1, sequenceLength, 7_168])
   let out = LoRADense(
     count: hiddenSize, configuration: configuration, noBias: true, index: layerIndex,
-    startIndex: startIndex, name: name.isEmpty ? "o" : "\(name)_o")
+    startIndex: startIndex, name: oName)
+  var outProjected = out(attended)
+  if let delta = LoKr.deltas(
+    attended, tokens: sequenceLength, inputCount: 7_168, layer: layerIndex,
+    targets: [(oName, hiddenSize)], configuration: configuration)[oName]
+  {
+    outProjected = outProjected + delta
+  }
   let projected: Model.IO
   if scaleFactor > 1 {
-    projected = Float(scaleFactor) * out(attended).to(.Float32)
+    projected = Float(scaleFactor) * outProjected.to(.Float32)
   } else {
-    projected = out(attended).to(.Float32)
+    projected = outProjected.to(.Float32)
   }
   let mapper: ModelWeightMapper = { format in
     var mapping = ModelWeightMapping()
@@ -1222,9 +1248,24 @@ private func LoRAH3Attention(
   return (mapper, Model([x], [projected]))
 }
 
+/// The importer stores q and k with the first 96 dimensions of every head interleaved for
+/// `Functional.cmul` (`ModelWeightElement.interleavedDimension`), so a LoKr delta in the source's
+/// row order is reordered the same way: row 2j + h of a head comes from row 48h + j.
+private func H3InterleavedRoPEOrder(_ delta: Model.IO, tokens: Int) -> Model.IO {
+  let rotary = delta.reshaped(
+    [tokens, 56, 96], offset: [0, 0, 0], strides: [7_168, 128, 1]
+  ).contiguous().reshaped([tokens, 56, 2, 48]).transposed(2, 3).contiguous().reshaped([
+    tokens, 56, 96,
+  ])
+  let rest = delta.reshaped(
+    [tokens, 56, 32], offset: [0, 0, 96], strides: [7_168, 128, 1]
+  ).contiguous()
+  return Concat(axis: 2)(rotary, rest).reshaped([1, tokens, 7_168])
+}
+
 private func LoRAH3SwiGLU(
   prefix: (String, String), hiddenSize: Int, layerIndex: Int,
-  configuration: LoRANetworkConfiguration,
+  configuration: LoRANetworkConfiguration, sequenceLength: Int,
   scaleFactor: Int? = nil, startIndex: Int = 0, name: String = ""
 ) -> (ModelWeightMapper, Model) {
   let x = Input()
@@ -1237,8 +1278,29 @@ private func LoRAH3SwiGLU(
   let down = LoRADense(
     count: hiddenSize, configuration: configuration, noBias: true, index: layerIndex,
     startIndex: startIndex, name: name.isEmpty ? "down" : "\(name)_down")
-  let upOutput = scaleFactor.map { up((1 / Float($0)) * x) } ?? up(x)
-  let out = down(Functional.swishMul(value: upOutput, gate: gate(x))).to(.Float32)
+  let upName = name.isEmpty ? "up" : "\(name)_up"
+  let gateName = name.isEmpty ? "gate" : "\(name)_gate"
+  let downName = name.isEmpty ? "down" : "\(name)_down"
+  let inputDeltas = LoKr.deltas(
+    x, tokens: sequenceLength, inputCount: hiddenSize, layer: layerIndex,
+    targets: [(upName, 14_336), (gateName, 14_336)], configuration: configuration)
+  var upOutput = scaleFactor.map { up((1 / Float($0)) * x) } ?? up(x)
+  if let delta = inputDeltas[upName] {
+    upOutput = upOutput + (scaleFactor.map { (1 / Float($0)) * delta } ?? delta)
+  }
+  var gateOutput = gate(x)
+  if let delta = inputDeltas[gateName] {
+    gateOutput = gateOutput + delta
+  }
+  let hidden = Functional.swishMul(value: upOutput, gate: gateOutput)
+  var downOutput = down(hidden)
+  if let delta = LoKr.deltas(
+    hidden, tokens: sequenceLength, inputCount: 14_336, layer: layerIndex,
+    targets: [(downName, hiddenSize)], configuration: configuration)[downName]
+  {
+    downOutput = downOutput + delta
+  }
+  let out = downOutput.to(.Float32)
   let mapper: ModelWeightMapper = { format in
     switch format {
     case .diffusers:
@@ -1326,7 +1388,7 @@ private func LoRAH3TransformerBlock(
   norm2.startIndex = startIndex
   let (feedForwardMapper, feedForward) = LoRAH3SwiGLU(
     prefix: ("\(prefix.0).mlp", "\(prefix.1).ff"), hiddenSize: hiddenSize, layerIndex: layerIndex,
-    configuration: configuration,
+    configuration: configuration, sequenceLength: sequenceLength,
     scaleFactor: scaleFactor, startIndex: startIndex)
   let normed2 = norm2(out).to(.Float16)
   let feedForwardInputs = spans.map { span in
@@ -1389,7 +1451,7 @@ private func LoRAH3TokenRefinerBlock(
   let norm2 = RMSNorm(epsilon: 1e-5, axis: [2], name: "refiner_norm2")
   let (feedForwardMapper, feedForward) = LoRAH3SwiGLU(
     prefix: ("\(prefix.0).mlp", "\(prefix.1).ff"), hiddenSize: hiddenSize, layerIndex: layerIndex,
-    configuration: configuration, name: "refiner")
+    configuration: configuration, sequenceLength: sequenceLength, name: "refiner")
   out = out + feedForward(norm2(out).to(.Float16))
   let mapper: ModelWeightMapper = { format in
     var mapping = attentionMapper(format)
@@ -1911,7 +1973,8 @@ public func LoRAMiniMaxH3(
   if !hasAudio {
     // Every head is evaluated (a small projection next to the blocks); the selector then keeps
     // the first head plus the weighted offsets of the heads this step spans.
-    projected = (projected.reshaped([videoLength, heads, 96])
+    projected =
+      (projected.reshaped([videoLength, heads, 96])
       .* headSelector.reshaped([1, heads, 1]).to(.Float32)).reduced(.sum, axis: [1])
   }
   let projectedVideo = -projected.reshaped([

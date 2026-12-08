@@ -501,12 +501,16 @@ extension UNetFixedEncoder {
       let runLoRASeparatelyIsPreferred = isQuantizedModel || externalOnDemand || isBF16
       // The LoRA graphs build dense 50-block layouts (the stock model and MiniMax H3 Image);
       // compressed checkpoints merge LoRAs instead.
+      // LoKr layers only run separately (see `LoKrFactors`), whatever the preference.
+      let lokr = LoKr.factors(graph, of: lora.map { $0.file })
       let shouldRunLoRASeparately =
-        !lora.isEmpty && !isLoHa && runLoRASeparatelyIsPreferred && rankOfLoRA > 0
-        && canRunLoRASeparately && layout.runsLoRASeparately
+        !lora.isEmpty && !isLoHa && layout.runsLoRASeparately
+        && ((rankOfLoRA > 0 && runLoRASeparatelyIsPreferred && canRunLoRASeparately)
+          || !lokr.isEmpty)
       let unetFixed: Model
       if shouldRunLoRASeparately {
         configuration.keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
+        configuration.lokr = lokr
         unetFixed =
           LoRAMiniMaxH3Fixed(
             timesteps: timesteps.count, hiddenSize: 5_376, layers: layout.layers.count,

@@ -87,6 +87,19 @@ swift_test(
 )
 
 swift_test(
+    name = "LoKrTests",
+    srcs = ["Tests/LoKrTests.swift"],
+    tags = [
+        "manual",
+        "requires-gpu",
+    ],
+    deps = [
+        ":SwiftDiffusion",
+        "@s4nnc//nnc",
+    ],
+)
+
+swift_test(
     name = "TeaCacheTests",
     srcs = ["Tests/TeaCacheTests.swift"],
     tags = [

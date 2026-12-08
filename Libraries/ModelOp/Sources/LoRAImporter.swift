@@ -1551,7 +1551,14 @@ public enum LoRAImporter {
             || key.contains("transformer_blocks_49_attn_")
             || key.contains("blocks_49_attn_qkv_proj"))
       }
-      if isMiniMaxH3 {
+      // LoKr factors have no fixed shape to check, so its layer names alone tell H3 apart.
+      let isMiniMaxH3LoKr = stateDict.keys.contains { key in
+        let flat = key.replacingOccurrences(of: ".", with: "_")
+        return flat.contains("_lokr_w")
+          && (flat.contains("blocks_49_attn_qkv_proj") || flat.contains("blocks_49_mlp_fc1")
+            || flat.contains("token_refiner_") || flat.contains("transformer_blocks_49_ff_net_"))
+      }
+      if isMiniMaxH3 || isMiniMaxH3LoKr {
         return forceVersionOr(.minimaxH3)
       }
       let isQwenImage2_1 = stateDict.contains { key, descriptor in
@@ -2903,6 +2910,97 @@ public enum LoRAImporter {
             }
           }
           progress(Float(i + total + 1) / Float(total * 2))
+        }
+        // LyCORIS LoKr layers keep their two factors: they run as a branch beside the base
+        // layers (`LoKr.branch`), never merged. A source layer that feeds several engine weights
+        // (the fused `qkv_proj` and `fc1`) is stored once, naming those weights (`LoKr.key`).
+        // Follows ComfyUI's `comfy/weight_adapter/lokr.py` for the factors and their scale.
+        func importLoKr() throws {
+          let factorNames: Set<String> = ["w1", "w1_a", "w1_b", "w2", "w2_a", "w2_b", "t2"]
+          var modules = [String: [String: TensorDescriptor]]()
+          for (key, descriptor) in stateDict {
+            guard let range = key.range(of: ".lokr_", options: .backwards) else { continue }
+            let factor = String(key[range.upperBound...])
+            guard factorNames.contains(factor) else { continue }
+            modules[String(key[..<range.lowerBound]), default: [:]][factor] = descriptor
+          }
+          let supportedTargets: Set<String> = ["q", "k", "v", "o", "up", "gate", "down"]
+          for (module, factors) in modules.sorted(by: { $0.key < $1.key }) {
+            // `t2` is the Tucker core of convolution layers, which MiniMax H3 doesn't adapt.
+            guard factors["t2"] == nil else { continue }
+            let newKeys = deriveUpKeys(
+              (module.replacingOccurrences(of: ".", with: "_") + ".lokr_w1").components(
+                separatedBy: "_"))
+            let prefix: String
+            let unetParams: ModelWeightElement
+            if let (_, value) = Self.findKeysAndValues(UNetMapping, keys: newKeys) {
+              prefix = modelPrefix
+              unetParams = value
+            } else if let (_, value) = Self.findKeysAndValues(UNetMappingFixed, keys: newKeys) {
+              prefix = modelPrefixFixed
+              unetParams = value
+            } else {
+              continue
+            }
+            // Engine weights are named `t-<name>-<layer>-0`.
+            var targets = [String]()
+            var layers = Set<Int>()
+            for name in unetParams {
+              let parts = name.components(separatedBy: "-")
+              guard parts.count == 4, parts[0] == "t", let layer = Int(parts[2]) else {
+                targets = []
+                break
+              }
+              targets.append(parts[1])
+              layers.insert(layer)
+            }
+            guard !targets.isEmpty, layers.count == 1, let layer = layers.first,
+              targets.allSatisfy({
+                supportedTargets.contains($0.hasPrefix("refiner_") ? String($0.dropFirst(8)) : $0)
+              })
+            else { continue }
+            func read(_ factor: String) throws -> Tensor<Float>? {
+              guard let descriptor = factors[factor], descriptor.shape.count == 2 else {
+                return nil
+              }
+              return try archive.with(descriptor) { Tensor<Float>(from: $0).copied() }
+            }
+            var written = [(String, Tensor<Float>)]()
+            var rank: Int? = nil
+            if let w1 = try read("w1") {
+              written.append(("w1", w1))
+            } else if let a = try read("w1_a"), let b = try read("w1_b"), a.shape[1] == b.shape[0] {
+              written += [("w1_a", a), ("w1_b", b)]
+              rank = b.shape[0]
+            } else {
+              continue
+            }
+            if let w2 = try read("w2") {
+              written.append(("w2", w2))
+            } else if let a = try read("w2_a"), let b = try read("w2_b"), a.shape[1] == b.shape[0] {
+              written += [("w2_a", a), ("w2_b", b)]
+              rank = b.shape[0]
+            } else {
+              continue
+            }
+            let alpha = try stateDict[module + ".alpha"].map {
+              try archive.with($0) { Tensor<Float32>(from: $0)[0] }
+            }
+            // alpha / rank of the last low-rank factor, and no alpha when both are full.
+            let scale = Float(
+              Double(alpha.flatMap { alpha in rank.map { alpha / Float($0) } } ?? 1) * scaleFactor)
+            for (factor, tensor) in written {
+              let value =
+                (factor == "w1" || factor == "w1_a") && scale != 1
+                ? graph.withNoGrad { (scale * graph.variable(tensor)).rawValue } : tensor
+              store.write(
+                LoKr.key(modelPrefix: prefix, targets: targets, layer: layer, factor: factor),
+                tensor: Tensor<FloatType>(from: value))
+            }
+          }
+        }
+        if modelVersion == .minimaxH3 || modelVersion == .minimaxH3Image {
+          try importLoKr()
         }
         for diagonalDownForRedefine in diagonalDownsForRedefine {
           guard let descriptor = stateDict[diagonalDownForRedefine.0 + "lora_up.weight"] else {
