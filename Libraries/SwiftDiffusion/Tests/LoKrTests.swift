@@ -13,7 +13,19 @@ final class LoKrTests: XCTestCase {
     var innerRank: Int?
   }
 
-  private var generator = SystemRandomNumberGenerator()
+  /// SplitMix64, so every run draws the same test data and the error bounds hold the same way.
+  private struct SeededGenerator: RandomNumberGenerator {
+    var state: UInt64
+    mutating func next() -> UInt64 {
+      state &+= 0x9E37_79B9_7F4A_7C15
+      var z = state
+      z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+      z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+      return z ^ (z >> 31)
+    }
+  }
+
+  private var generator = SeededGenerator(state: 1)
 
   private func randomMatrix(_ rows: Int, _ columns: Int, scale: Float) -> [[Float]] {
     return (0..<rows).map { _ in
@@ -201,6 +213,8 @@ final class LoKrTests: XCTestCase {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: directory) }
+    // The base weights and inputs come from nnc's generator.
+    DynamicGraph.setSeed(1)
     let graph = DynamicGraph()
     let hiddenSize = 8
     for fixed in [false, true] {
