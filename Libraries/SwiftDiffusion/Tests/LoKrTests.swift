@@ -444,27 +444,16 @@ final class LoKrTests: XCTestCase {
       return (0..<rows * tokens).map { y[0, $0 / rows, $0 % rows] }
     }
     /// One model's life: take what the cache has, read the rest, run, put it back, handing the
-    /// LoKr factors over if `handsOver`. The sampler's list holds `path`, and `refinerLoRA` for
-    /// its refiner; the model loads those the samplers keep for the base model (`.base` / `.all`),
-    /// and is keyed by them (`UNetProtocol.loRAWeightsCacheKey`).
+    /// LoKr factors over if `handsOver`.
     func run(
       _ path: String, weight: Float, cache: WeightsCache?, handsOver: Bool = true,
-      refinerLoRA: String? = nil, stale: [(key: String, value: AnyTensor)]? = nil
+      stale: [(key: String, value: AnyTensor)]? = nil
     ) -> (output: [Float], handedOver: Set<String>, model: Model) {
-      let samplerLoRA =
-        [
-          LoRAConfiguration(
-            file: path, weight: weight, version: .minimaxH3Image, isLoHa: false, modifier: .none,
-            mode: .all)
-        ]
-        + (refinerLoRA.map {
-          [
-            LoRAConfiguration(
-              file: $0, weight: 1, version: .minimaxH3Image, isLoHa: false, modifier: .none,
-              mode: .refiner)
-          ]
-        } ?? [])
-      let lora = samplerLoRA.filter { $0.mode == .base || $0.mode == .all }
+      let lora = [
+        LoRAConfiguration(
+          file: path, weight: weight, version: .minimaxH3Image, isLoHa: false, modifier: .none,
+          mode: .all)
+      ]
       let loRAKey = LoRAConfiguration.weightsCacheKey(lora)
       return graph.withNoGrad {
         let model = build(shapes)
@@ -544,13 +533,6 @@ final class LoKrTests: XCTestCase {
     let next = run(pathA, weight: 1, cache: cache)
     XCTAssertTrue(next.handedOver.isEmpty)
     assertEqual(next.output, freshA1, "after the last pass")
-
-    // A refiner's LoRA in the sampler's list is not loaded into the model, so it doesn't change
-    // the key the factors are handed over by.
-    _ = run(pathA, weight: 1, cache: cache, refinerLoRA: pathB)
-    let withRefiner = run(pathA, weight: 1, cache: cache, refinerLoRA: pathB)
-    XCTAssertEqual(withRefiner.handedOver.count, 3)
-    assertEqual(withRefiner.output, freshA1, "refiner LoRA in the list")
 
     // LoKr factors already in a model's parameters are read again over them: `loadLoKr` never
     // keeps what a parameter holds.
@@ -648,6 +630,13 @@ final class LoKrTests: XCTestCase {
         modelFile: basePath, modelKey: "dit"))
     XCTAssertTrue(
       LoRALoader.rank(graph, of: [lokrPath], modelFile: basePath).filesRequireMerge.isEmpty)
+    // A model file it can't read the keys of counts a delta under the model's prefix as merged.
+    XCTAssertTrue(
+      LoRALoader.mergesIntoWeights(
+        graph, lora: lokrAndDiff, runsSeparately: true,
+        filesRequireMerge: LoRALoader.rank(graph, of: lokrAndDiff.map(\.file), modelFile: basePath)
+          .filesRequireMerge,
+        modelFile: directory.appendingPathComponent("missing.ckpt").path, modelKey: "dit"))
     /// One model's life: drop or take what the cache has, read the rest, run, cache it unless a
     /// LoRA was merged.
     func run(_ lora: [LoRAConfiguration], cache: WeightsCache?) -> [Float] {

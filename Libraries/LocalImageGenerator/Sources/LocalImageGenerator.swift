@@ -5616,6 +5616,8 @@ extension LocalImageGenerator {
         firstPassX_T = x
         firstPassStartStep = split
       }
+      // A hires fix's second pass builds a UNet for the same model file and LoRAs if it has steps
+      // left, so this pass hands its separately run LoRA over to it.
       guard
         var x =
           try? modelPreloader.consumeUNet(
@@ -5645,7 +5647,8 @@ extension LocalImageGenerator {
             ) { step, tensor in
               feedback(.sampling(step + firstPassStartStep), signposts, tensor)
             }, sampler: sampler, scale: firstPassScale, tokenLengthUncond: tokenLengthUncond,
-            tokenLengthCond: tokenLengthCond)
+            tokenLengthCond: tokenLengthCond,
+            handsOverLoRA: hiresFixEnabled && initTimestep.roundedDownStartStep < sampling.steps)
       else {
         return (nil, nil, 1)
       }

@@ -63,10 +63,13 @@ public struct LoRALoader {
       deltas.formUnion(keys.lazy.filter { $0.hasPrefix(prefix) })
     }
     guard !deltas.isEmpty else { return false }
-    // A model file that can't be opened can't be checked; count the deltas as merged.
+    // A model file that lists no keys (missing or unreadable: opening it still succeeds) can't be
+    // checked; count the deltas as merged.
     var mergesDelta = true
     graph.openStore(modelFile, flags: .readOnly) { store in
-      mergesDelta = !deltas.isDisjoint(with: store.keys)
+      let keys = store.keys
+      guard !keys.isEmpty else { return }
+      mergesDelta = !deltas.isDisjoint(with: keys)
     }
     return mergesDelta
   }
