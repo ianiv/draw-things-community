@@ -1458,8 +1458,7 @@ extension ModelPreloader {
           return unets[0] as? UNetWrapper<FloatType>
         }
       }()
-      if let unet = unet, sampler.lora.isEmpty || unet.didRunLoRASeparately, let model = unet.model
-      {
+      if let unet = unet, !unet.didMergeLoRA, let model = unet.model {
         weightsCache.attach(
           sampler.filePath + sampler.suffix, from: model.parameters,
           loRAKey: LoRAConfiguration.weightsCacheKey(sampler.lora))

@@ -44,6 +44,17 @@ public struct UNetWrapper<FloatType: TensorNumeric & BinaryFloatingPoint>: UNetP
       return unetFromNNC.didRunLoRASeparately
     #endif
   }
+  public var didMergeLoRA: Bool {
+    #if !os(Linux)
+      if preferCoreML {
+        return unetFromCoreML.didMergeLoRA
+      } else {
+        return unetFromNNC.didMergeLoRA
+      }
+    #else
+      return unetFromNNC.didMergeLoRA
+    #endif
+  }
   public func unloadResources() {
     unetFromNNC.unloadResources()
     #if !os(Linux)

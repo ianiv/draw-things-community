@@ -16,6 +16,7 @@ public struct UNetFromCoreML<FloatType: TensorNumeric & BinaryFloatingPoint>: UN
   public init() {}
   public var isLoaded: Bool { unetChunk1 != nil && unetChunk2 != nil }
   public let didRunLoRASeparately: Bool = false
+  public private(set) var didMergeLoRA: Bool = false
   public func unloadResources() {
     unetChunk1?.unloadResources()
     unetChunk2?.unloadResources()
@@ -56,6 +57,7 @@ extension UNetFromCoreML {
     #if !((os(macOS) || (os(iOS) && targetEnvironment(macCatalyst))) && (arch(i386) || arch(x86_64)))
       // We cannot handle upcast attention, yet.
       self.version = version
+      didMergeLoRA = lora.contains { $0.version == version }
       let c = c[0]
       guard version != .kandinsky21, upcastAttention == false,
         injectControlsAndAdapters.injectControls == false,

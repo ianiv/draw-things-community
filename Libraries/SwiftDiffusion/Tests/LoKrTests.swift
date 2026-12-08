@@ -527,4 +527,133 @@ final class LoKrTests: XCTestCase {
     }
     assertEqual(run(pathB, weight: 1, cache: nil, stale: staleOther).output, freshB1, "stale file")
   }
+
+  /// Follows `UNetFromNNC.compileModel` and `ModelPreloader.consumeUNet` for a LoKr, which always
+  /// runs separately, beside a LoRA with a full-weight delta (`diff_b`), which merges even then:
+  /// weights with the delta merged are never cached as the model file's, so a later run without
+  /// LoRAs reads the file's own.
+  func testWeightsWithAMergedDeltaAreNotCached() throws {
+    guard DeviceKind.GPUs.count > 0 else { throw XCTSkip("Metal GPU required") }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let graph = DynamicGraph()
+    let tokens = 5
+    let columns = 8
+    let rows = 12
+    let basePath = directory.appendingPathComponent("base.ckpt").path
+    let lokrPath = directory.appendingPathComponent("lokr.ckpt").path
+    let diffPath = directory.appendingPathComponent("diff.ckpt").path
+    graph.openStore(lokrPath) { store in
+      _ = writeFactors(
+        store, targets: ["q"], layer: 0, rows: rows, columns: columns, outer: (4, 2),
+        outerRank: nil, innerRank: 2)
+    }
+    let biasDelta = (0..<rows).map { _ in Float16(Float.random(in: 0.5...1, using: &generator)) }
+    graph.openStore(diffPath) { store in
+      store.write("__dit__[t-q-0-1]", tensor: Tensor<Float16>(biasDelta, .CPU, .C(rows)))
+    }
+    let input = graph.variable(
+      tensor(randomMatrix(tokens, columns, scale: 1)).reshaped(.HWC(1, tokens, columns)).toGPU(0))
+    func build(_ lokr: [String: [LoKrFactors]]?) -> Model {
+      let x = Input()
+      var out = Dense(count: rows, name: "q")(x)
+      if let lokr {
+        var configuration = LoRANetworkConfiguration(rank: 0, scale: 1, highPrecision: false)
+        configuration.lokr = lokr
+        out =
+          out
+          + LoKr.deltas(
+            x, tokens: tokens, inputCount: columns, layer: 0, targets: [("q", rows)],
+            configuration: configuration)["q"]!
+      }
+      return Model([x], [out])
+    }
+    graph.withNoGrad {
+      let base = build(nil)
+      _ = base(inputs: input)
+      graph.openStore(basePath) { $0.write("dit", model: base) }
+    }
+    func configuration(_ file: String) -> LoRAConfiguration {
+      return LoRAConfiguration(
+        file: file, weight: 1, version: .minimaxH3Image, isLoHa: false, modifier: .none,
+        mode: .all)
+    }
+    let lokrOnly = [configuration(lokrPath)]
+    let lokrAndDiff = [configuration(lokrPath), configuration(diffPath)]
+    XCTAssertEqual(
+      Set(
+        LoRALoader.rank(graph, of: lokrAndDiff.map(\.file), modelFile: basePath)
+          .filesRequireMerge.keys), [diffPath])
+    XCTAssertTrue(
+      LoRALoader.rank(graph, of: [lokrPath], modelFile: basePath).filesRequireMerge.isEmpty)
+    /// One model's life: drop or take what the cache has, read the rest, run, cache it unless a
+    /// LoRA was merged.
+    func run(_ lora: [LoRAConfiguration], cache: WeightsCache?) -> [Float] {
+      let files = lora.map(\.file)
+      let lokr = LoKr.factors(graph, of: files)
+      let filesRequireMerge = LoRALoader.rank(graph, of: files, modelFile: basePath)
+        .filesRequireMerge
+      let runsSeparately = !lokr.isEmpty
+      let mergesLoRA = LoRALoader.mergesIntoWeights(
+        lora: lora, runsSeparately: runsSeparately, filesRequireMerge: filesRequireMerge)
+      return graph.withNoGrad {
+        let model = build(runsSeparately ? lokr : nil)
+        model.compile(inputs: input)
+        if mergesLoRA {
+          _ = cache?.remove(at: basePath)
+        }
+        let loadedFromWeightsCache =
+          !mergesLoRA && (cache?.detach(basePath, to: model.parameters) ?? false)
+        graph.openStore(basePath, flags: .readOnly) { store in
+          LoRALoader.openStore(graph, lora: lora) { loader in
+            store.read("dit", model: model) { name, dataType, format, shape in
+              guard runsSeparately else {
+                return loadedFromWeightsCache ? .fail : .continue(name)
+              }
+              let result = loader.concatenateLoRA(
+                graph, LoRAMapping: [0: 0], filesRequireMerge: filesRequireMerge, name: name,
+                store: store, dataType: dataType, format: format, shape: shape, of: Float16.self)
+              if case .continue = result, loadedFromWeightsCache { return .fail }
+              return result
+            }
+          }
+        }
+        let y = DynamicGraph.Tensor<Float>(from: model(inputs: input)[0].as(of: Float16.self))
+          .toCPU().rawValue
+        if !mergesLoRA {
+          cache?.attach(
+            basePath, from: model.parameters, loRAKey: LoRAConfiguration.weightsCacheKey(lora))
+        }
+        return (0..<rows * tokens).map { y[0, $0 / rows, $0 % rows] }
+      }
+    }
+    func assertEqual(
+      _ a: [Float], _ b: [Float], _ message: String, file: StaticString = #filePath,
+      line: UInt = #line
+    ) {
+      let error = zip(a, b).reduce(0) { $0 + ($1.0 - $1.1) * ($1.0 - $1.1) }
+      let magnitude = a.reduce(0) { $0 + $1 * $1 }
+      XCTAssertLessThan((error / magnitude).squareRoot(), 1e-3, message, file: file, line: line)
+    }
+    let plain = run([], cache: nil)
+    let freshLoKr = run(lokrOnly, cache: nil)
+    let freshMerged = run(lokrAndDiff, cache: nil)
+    // The bias delta moves every output by at least 0.5.
+    for (merged, lokr) in zip(freshMerged, freshLoKr) {
+      XCTAssertGreaterThan(merged - lokr, 0.4)
+    }
+
+    let cache = WeightsCache(maxTotalCacheSize: 1 << 30, memorySubsystem: .UMA)
+    assertEqual(run([], cache: cache), plain, "plain")
+    XCTAssertNotNil(cache[basePath])
+    assertEqual(run(lokrAndDiff, cache: cache), freshMerged, "merged")
+    XCTAssertNil(cache[basePath], "merged weights cached as the model file's")
+    assertEqual(run([], cache: cache), plain, "plain after merged")
+
+    // A LoKr alone merges nothing, so the weights it ran with are still cached.
+    assertEqual(run(lokrOnly, cache: cache), freshLoKr, "LoKr")
+    XCTAssertNotNil(cache[basePath])
+    assertEqual(run([], cache: cache), plain, "plain after LoKr")
+  }
 }

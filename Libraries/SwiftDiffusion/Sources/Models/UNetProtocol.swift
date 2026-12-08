@@ -63,6 +63,9 @@ public protocol UNetProtocol {
   var model: AnyModel? { get }
   var modelAndWeightMapper: (AnyModel, ModelWeightMapper)? { get }
   var didRunLoRASeparately: Bool { get }
+  /// Whether the last `compileModel` merged a LoRA into the weights
+  /// (`LoRALoader.mergesIntoWeights`), which then must not be cached as the model file's.
+  var didMergeLoRA: Bool { get }
   mutating func compileModel(
     filePath: String, externalOnDemand: Bool, deviceProperties: DeviceProperties,
     version: ModelVersion,
@@ -664,6 +667,7 @@ public struct UNetFromNNC<FloatType: TensorNumeric & BinaryFloatingPoint>: UNetP
   public init() {}
   public var isLoaded: Bool { unet != nil }
   public private(set) var didRunLoRASeparately: Bool = false
+  public private(set) var didMergeLoRA: Bool = false
   public func unloadResources() {}
 }
 
@@ -2497,9 +2501,13 @@ extension UNetFromNNC {
     // Merging LoRAs hands back float tensors (`.final`) for the weights they touch, which are
     // copied into the existing parameters. Cached parameters of an 8-bit model loaded with `.jit`
     // stay quantized, so that copy asserts in ccv_nnc_data_transfer on mismatched element sizes.
-    // ModelPreloader only caches runs without LoRAs or with LoRAs run separately; match that here
-    // and drop the entry rather than keep a second copy of the weights resident while reloading.
-    let mergesLoRA = !lora.isEmpty && version != .kandinsky21 && !didRunLoRASeparately
+    // ModelPreloader caches only models that merged no LoRA (`didMergeLoRA`); match that here and
+    // drop the entry rather than keep a second copy of the weights resident while reloading.
+    let mergesLoRA =
+      version != .kandinsky21
+      && LoRALoader.mergesIntoWeights(
+        lora: lora, runsSeparately: didRunLoRASeparately, filesRequireMerge: filesRequireMerge)
+    didMergeLoRA = mergesLoRA
     if mergesLoRA {
       _ = weightsCache.remove(at: weightsCacheKey)
     }

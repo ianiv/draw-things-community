@@ -45,6 +45,15 @@ public struct LoRALoader {
       handler(LoRALoader(stores: stores, weights: lora.map(\.weight), isLoHas: lora.map(\.isLoHa)))
     }
   }
+  /// Whether loading a model with `lora` merges any of it into the model's weights, which then
+  /// differ from the model file's and must not be cached under its name (`WeightsCache`).
+  /// LoRAs that don't run separately merge; those that do still merge their full-weight deltas
+  /// (`filesRequireMerge`, from `rank`: imported `diff` / `diff_b`), see `concatenateLoRA`.
+  public static func mergesIntoWeights(
+    lora: [LoRAConfiguration], runsSeparately: Bool, filesRequireMerge: [String: Set<String>]
+  ) -> Bool {
+    return !lora.isEmpty && (!runsSeparately || !filesRequireMerge.isEmpty)
+  }
   // Compute the LoRA rank of all loras.
   public static func rank(
     _ graph: DynamicGraph, of files: [String], prefix: String = "", modelFile: String? = nil,
