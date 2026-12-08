@@ -1584,6 +1584,8 @@ extension LocalImageGenerator {
     feedback:
       @escaping (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?) -> Bool
   ) -> ([Tensor<FloatType>]?, [Tensor<Float>]?, Int) {
+    weightsCache.removeLoRAHandover()
+    defer { weightsCache.removeLoRAHandover() }
 
     let depth =
       (hints.first {

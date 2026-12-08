@@ -102,6 +102,14 @@ public struct LoRAConfiguration: Equatable, Codable {
   }
 }
 
+extension LoRAConfiguration {
+  /// Names the LoRA tensors a model built with `lora` loads (each file with its weight, in
+  /// order), for `WeightsCache.attach` and `detachLoRA`.
+  public static func weightsCacheKey(_ lora: [LoRAConfiguration]) -> String {
+    return lora.map { "\($0.file)@\($0.weight)" }.joined(separator: "|")
+  }
+}
+
 public struct DeviceProperties {
   public var isFreadPreferred: Bool
   public var memoryCapacity: MemoryCapacity

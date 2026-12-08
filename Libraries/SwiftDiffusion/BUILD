@@ -95,6 +95,7 @@ swift_test(
     ],
     deps = [
         ":SwiftDiffusion",
+        "//Libraries/WeightsCache",
         "@s4nnc//nnc",
     ],
 )

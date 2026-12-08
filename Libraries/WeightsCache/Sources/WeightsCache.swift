@@ -19,6 +19,7 @@ public final class WeightsCache {
       // Clear on every set, not only when the limit shrinks: setting the limit to 0 and back is
       // how a host empties the cache, and the encoded prompt should go with the weights.
       textEncoderOutput = nil
+      loRAHandover = nil
       guard maxTotalCacheSize < oldValue else { return }
       evict(for: 0)  // Trigger eviction logic.
     }
@@ -31,6 +32,13 @@ public final class WeightsCache {
   public var textEncoderOutput: TextEncoderOutput? = nil
   /// How many times `textEncoderOutput` was reused instead of running the text encoder.
   public var textEncoderOutputHits: Int = 0
+  /// The LoRA parameters (`isLoRAParameter`) of the last model put in the cache with a LoRA key,
+  /// for the next model built for the same weights and LoRAs (MiniMax H3 Image's Empty Picture
+  /// Steps build a second model for the same generation). They are never cached with the weights:
+  /// those are keyed by model file alone, while LoRA tensors depend on each LoRA's file and weight.
+  /// The generator removes them when a generation ends (`removeLoRAHandover`), so none outlive it.
+  private var loRAHandover:
+    (file: String, loRAKey: String, weights: [(key: String, value: AnyTensor)])? = nil
   private var timestamp: Int64
   private var currentTotalSize: UInt64  // Optional: if you also have a total size limit
 
@@ -98,6 +106,17 @@ public final class WeightsCache {
     map.removeAll()
     heap = Heap()
     textEncoderOutput = nil
+    loRAHandover = nil
+  }
+
+  public func removeLoRAHandover() {
+    loRAHandover = nil
+  }
+
+  /// Whether the parameter belongs to a LoRA run separately from the model's weights: low-rank
+  /// `lora_up` / `lora_down` or a LoKr factor (`LoKr.parameterName`).
+  public static func isLoRAParameter(_ key: String) -> Bool {
+    return key.contains("lora_down") || key.contains("lora_up") || key.contains("lokr~")
   }
 
   public func removeTextEncoderOutput() {
@@ -173,20 +192,48 @@ extension WeightsCache {
     return true
   }
 
-  public func attach(_ file: String, from parameters: @autoclosure () -> Model.Parameters) {
+  /// Moves the LoRA parameters handed over for `file` and `loRAKey` into `parameters`, and returns
+  /// the names it set; the model should not read those again. Parameters handed over for anything
+  /// else are dropped.
+  public func detachLoRA(
+    _ file: String, loRAKey: String, to parameters: @autoclosure () -> Model.Parameters
+  ) -> Set<String> {
+    guard let handover = loRAHandover else { return [] }
+    loRAHandover = nil
+    guard handover.file == file, handover.loRAKey == loRAKey else { return [] }
+    var weights = handover.weights
+    let names = Set(weights.map(\.key))
+    parameters().attach(consuming: &weights)
+    // What is left was not moved in (a name or a tensor type the model doesn't have).
+    return names.subtracting(weights.map(\.key))
+  }
+
+  /// Caches the model's weights under `file`, without its LoRA parameters. With a `loRAKey`
+  /// (`LoRAConfiguration.weightsCacheKey`) on a unified memory device, those are handed over to
+  /// the next `detachLoRA` for the same file and key instead of being freed; moving them costs
+  /// nothing there, while a discrete GPU would have to copy them out.
+  public func attach(
+    _ file: String, from parameters: @autoclosure () -> Model.Parameters, loRAKey: String? = nil
+  ) {
     guard maxTotalCacheSize > 0 else { return }
     switch memorySubsystem {
     case .UMA:
       let parameters = parameters()
       var size = parameters.size  // Make sure we grab size prior to detach.
-      let weights = parameters.detach(.GPU(0)).filter {
-        guard !$0.key.contains("lora_down") && !$0.key.contains("lora_up") else {
-          size = UInt64(max(Int(size) - $0.value.size, 0))
-          return false
+      var weights = [(key: String, value: AnyTensor)]()
+      var lora = [(key: String, value: AnyTensor)]()
+      for keyValue in parameters.detach(.GPU(0)) {
+        if Self.isLoRAParameter(keyValue.key) {
+          size = UInt64(max(Int(size) - keyValue.value.size, 0))
+          lora.append(keyValue)
+        } else {
+          weights.append(keyValue)
         }
-        return true
       }
       self[file] = (size: size, weights: weights)
+      if let loRAKey = loRAKey {
+        loRAHandover = lora.isEmpty ? nil : (file: file, loRAKey: loRAKey, weights: lora)
+      }
     case .dGPU:
       guard self[file] == nil else {
         // If already exists, nothing to attach. But we need to update the timestamp.
@@ -197,7 +244,7 @@ extension WeightsCache {
       var size = parameters.size  // Make sure we grab size prior to detach.
       // Otherwise copy to CPU.
       let weights = parameters.detach(.CPU).filter {
-        guard !$0.key.contains("lora_down") && !$0.key.contains("lora_up") else {
+        guard !Self.isLoRAParameter($0.key) else {
           size = UInt64(max(Int(size) - $0.value.size, 0))
           return false
         }

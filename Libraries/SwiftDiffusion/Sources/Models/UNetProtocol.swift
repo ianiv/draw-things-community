@@ -767,6 +767,7 @@ extension UNetFromNNC {
     let tileScaleFactor: Int
     let graph = xT.graph
     var unet: ModelBuilderOrModel
+    let loRAKey = LoRAConfiguration.weightsCacheKey(lora)
     let lora = Array(
       (OrderedDictionary<String, LoRAConfiguration>(
         lora.filter({ $0.version == version }).map {
@@ -2504,6 +2505,10 @@ extension UNetFromNNC {
     }
     let loadedFromWeightsCache =
       !mergesLoRA && weightsCache.detach(weightsCacheKey, to: unet.unwrapped.parameters)
+    let handedOverLoRA = Set(
+      weightsCache.detachLoRA(
+        weightsCacheKey, loRAKey: loRAKey, to: unet.unwrapped.parameters
+      ).map { "__\(modelKey)__[\($0)]" })
 
     func shouldOffload(name: String) -> Bool {
       guard externalOnDemandPartially else {
@@ -2564,7 +2569,8 @@ extension UNetFromNNC {
       return false
     }
     func loadWeights(
-      _ unet: ModelBuilderOrModel, from store: DynamicGraph.Store, loadedFromWeightsCache: Bool
+      _ unet: ModelBuilderOrModel, from store: DynamicGraph.Store, loadedFromWeightsCache: Bool,
+      handedOverLoRA: Set<String>
     ) {
       if !lora.isEmpty && version != .kandinsky21 {
         if didRunLoRASeparately {
@@ -2701,6 +2707,7 @@ extension UNetFromNNC {
                 codec: [.jit, .q6p, .q8p, .ezm7, .i8x, externalData]
               ) {
                 name, dataType, format, shape in
+                guard !handedOverLoRA.contains(name) else { return .fail }
                 if let result = controlModelLoader.loadMergedWeight(name: name) {
                   if case .continue(let name, _, let store) = result, shouldOffload(name: name) {
                     return .continue(
@@ -2885,9 +2892,11 @@ extension UNetFromNNC {
     graph.openStore(
       filePath, flags: .readOnly, externalStore: TensorData.externalStore(filePath: filePath)
     ) { store in
-      loadWeights(unet, from: store, loadedFromWeightsCache: loadedFromWeightsCache)
+      loadWeights(
+        unet, from: store, loadedFromWeightsCache: loadedFromWeightsCache,
+        handedOverLoRA: handedOverLoRA)
       teaCache?.loadModels(from: store) { model, store in
-        loadWeights(model, from: store, loadedFromWeightsCache: false)
+        loadWeights(model, from: store, loadedFromWeightsCache: false, handedOverLoRA: [])
       }
       if let unconditionalUNet = unconditionalUNet {
         store.read(

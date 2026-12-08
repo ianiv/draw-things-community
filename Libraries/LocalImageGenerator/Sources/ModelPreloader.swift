@@ -1460,7 +1460,9 @@ extension ModelPreloader {
       }()
       if let unet = unet, sampler.lora.isEmpty || unet.didRunLoRASeparately, let model = unet.model
       {
-        weightsCache.attach(sampler.filePath + sampler.suffix, from: model.parameters)
+        weightsCache.attach(
+          sampler.filePath + sampler.suffix, from: model.parameters,
+          loRAKey: LoRAConfiguration.weightsCacheKey(sampler.lora))
       }
       return try x.get().x
     case .kandinsky21, .pixart, .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .v1, .v2,
