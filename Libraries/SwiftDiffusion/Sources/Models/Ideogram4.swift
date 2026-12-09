@@ -154,7 +154,9 @@ public func Ideogram4ReferenceTokens<FloatType: TensorNumeric & BinaryFloatingPo
   let gridWidth = shape[2] / 4
   let channels = shape[3]
   // Each patch row's 4 pixels x C channels are already contiguous, so a 4-dimension permute does.
-  return latent.reshaped(.NHWC(gridHeight, 4, gridWidth, 4 * channels))
+  // The latent is copied first: `FirstStage.scale` returns an alias, and reshaping an alias to
+  // another shape of the same rank keeps its strides, which the permute's alias then refuses.
+  return latent.copied().reshaped(.NHWC(gridHeight, 4, gridWidth, 4 * channels))
     .permuted(0, 2, 1, 3).contiguous().reshaped(.WC(gridHeight * gridWidth, 16 * channels))
 }
 

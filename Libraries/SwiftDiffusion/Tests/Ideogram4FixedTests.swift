@@ -86,3 +86,46 @@ final class Ideogram4FixedTests: XCTestCase {
     XCTAssertEqual(mapping["embed_image_indicator.weight"]?.first, "t-indicator_embedding-0-0")
   }
 }
+
+extension Ideogram4FixedTests {
+  /// Packs real-sized latents on the GPU, given as `FirstStage.scale` returns them: a 4-dimension
+  /// alias of the contiguous 6-dimension result.
+  func testReferenceTokensPackScaledLatentsOnTheGPU() {
+    let graph = DynamicGraph()
+    for (height, width) in [(128, 128), (96, 160)] {
+      let channels = 32
+      var source = Tensor<FloatType>(.CPU, .NHWC(1, height, width, channels))
+      for y in 0..<height {
+        for x in 0..<width {
+          for c in 0..<channels {
+            source[0, y, x, c] = FloatType(Float((y * 131 + x * 17 + c * 7) % 2_003) / 8)
+          }
+        }
+      }
+      graph.withNoGrad {
+        let scaled = graph.variable(source.toGPU(0)).reshaped(
+          format: .NHWC, shape: [1, height / 2, 2, width / 2, 2, channels]
+        ).contiguous().reshaped(.NHWC(1, height, width, channels))
+        let tokens = Ideogram4ReferenceTokens(scaled).rawValue.toCPU()
+        let gridWidth = width / 4
+        XCTAssertEqual(Array(tokens.shape), [height / 4 * gridWidth, 16 * channels])
+        var mismatches = 0
+        for gy in 0..<(height / 4) {
+          for gx in 0..<gridWidth {
+            for py in 0..<4 {
+              for px in 0..<4 {
+                for c in 0..<channels
+                where tokens[gy * gridWidth + gx, (py * 4 + px) * channels + c]
+                  != source[0, gy * 4 + py, gx * 4 + px, c]
+                {
+                  mismatches += 1
+                }
+              }
+            }
+          }
+        }
+        XCTAssertEqual(mismatches, 0, "\(height) x \(width)")
+      }
+    }
+  }
+}
