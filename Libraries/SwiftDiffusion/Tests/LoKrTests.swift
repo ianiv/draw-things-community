@@ -339,6 +339,20 @@ final class LoKrTests: XCTestCase {
         XCTAssertGreaterThan(magnitude, 0, target)
         XCTAssertLessThan((error / magnitude).squareRoot(), 1e-5, target)
       }
+      // A cache shared by the weights of the layer gives the same deltas, and forms each fused
+      // product once.
+      let cache = LoKr.ProductCache()
+      for target in counts.keys.sorted() {
+        let name = "__dit__[t-\(target)-2-0]"
+        let shape: TensorShape = [counts[target]!, columns]
+        let cached = loader.loKrDelta(graph, name: name, shape: shape, rows: rows, cache: cache)
+        let plain = loader.loKrDelta(graph, name: name, shape: shape, rows: rows)
+        func values(_ tensor: Tensor<Float>?) -> [Float]? {
+          tensor.map { t in (0..<(shape[0] * shape[1])).map { t[$0 / shape[1], $0 % shape[1]] } }
+        }
+        XCTAssertEqual(values(cached), values(plain), target)
+      }
+      XCTAssertEqual(cache.products.count, 3)
       XCTAssertNil(loader.loKrDelta(graph, name: "__dit__[t-o-2-0]", shape: [8, 12], rows: rows))
       XCTAssertNil(loader.loKrDelta(graph, name: "__dit__[t-q-2-1]", shape: [256], rows: rows))
       XCTAssertNil(

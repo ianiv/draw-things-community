@@ -35,6 +35,20 @@ public struct LoKrFactors: Equatable {
 }
 
 public enum LoKr {
+  /// The source layers' products `LoRALoader.loKrDelta` formed for the layer asked for last.
+  public final class ProductCache {
+    var layer: String?
+    var products = [String: Tensor<Float>]()
+
+    public init() {}
+
+    func keep(layer: String) {
+      guard layer != self.layer else { return }
+      self.layer = layer
+      products = [:]
+    }
+  }
+
   /// A source layer can feed several engine weights (ComfyUI's fused MiniMax H3 `qkv_proj` feeds
   /// `q`, `k` and `v`), and a Kronecker product cannot be split along their boundaries, so the
   /// factors are stored per source layer and the engine weights it feeds are named in the key, in
@@ -254,8 +268,13 @@ extension LoRALoader {
   /// main-block q and k take the RoPE row order (`MiniMaxH3InterleavedRoPERowOrder`), which the
   /// runtime applies to their branch outputs; the token refiner's (`refiner_q`, `refiner_k`)
   /// have no rotary embedding and keep the source's order.
+  ///
+  /// `cache`, when given, keeps each source layer's kron(W1, W2) for the other weights it feeds, so
+  /// a fused layer (q, k and v) is formed once: ask for the weights of one layer together, as the
+  /// cache only keeps the layer asked for last.
   public func loKrDelta(
-    _ graph: DynamicGraph, name: String, shape: TensorShape, rows: (String) -> Int?
+    _ graph: DynamicGraph, name: String, shape: TensorShape, rows: (String) -> Int?,
+    cache: LoKr.ProductCache? = nil
   ) -> Tensor<Float>? {
     guard shape.count == 2, name.hasPrefix("__"), name.hasSuffix("]"),
       let open = name.range(of: "__[t-")
@@ -271,6 +290,7 @@ extension LoRALoader {
     func modelKey(_ target: String) -> String {
       return "__\(modelPrefix)__[t-\(target)-\(layer)-0]"
     }
+    cache?.keep(layer: "\(modelPrefix)-\(layer)")
     var sum: DynamicGraph.Tensor<Float>? = nil
     graph.withNoGrad {
       for (file, keys) in self.keys.enumerated() {
@@ -303,13 +323,21 @@ extension LoRALoader {
             else { return nil }
             return a * b
           }
-          guard let w1 = factor("w1"), let w2 = factor("w2") else { continue }
-          let (m, n) = (w1.shape[0], w1.shape[1])
-          let (p, q) = (w2.shape[0], w2.shape[1])
-          guard m * p == total, n * q == columns else { continue }
-          // Row i · p + k, column j · q + l of the product is W1[i, j] · W2[k, l].
-          let product = (w1.reshaped(.NCHW(m, 1, n, 1)) .* w2.reshaped(.NCHW(1, p, 1, q)))
-            .reshaped(.NC(total, columns)).rawValue.toCPU()
+          let cacheKey = "\(file)|\(group)"
+          let product: Tensor<Float>
+          if let cached = cache?.products[cacheKey] {
+            guard cached.shape[0] == total, cached.shape[1] == columns else { continue }
+            product = cached
+          } else {
+            guard let w1 = factor("w1"), let w2 = factor("w2") else { continue }
+            let (m, n) = (w1.shape[0], w1.shape[1])
+            let (p, q) = (w2.shape[0], w2.shape[1])
+            guard m * p == total, n * q == columns else { continue }
+            // Row i · p + k, column j · q + l of the product is W1[i, j] · W2[k, l].
+            product = (w1.reshaped(.NCHW(m, 1, n, 1)) .* w2.reshaped(.NCHW(1, p, 1, q)))
+              .reshaped(.NC(total, columns)).rawValue.toCPU()
+            if targets.count > 1 { cache?.products[cacheKey] = product }
+          }
           let order: [Int]? =
             (target == "q" || target == "k") && count % 128 == 0
             ? MiniMaxH3InterleavedRoPERowOrder(rows: count) : nil
