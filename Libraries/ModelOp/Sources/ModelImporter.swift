@@ -531,10 +531,17 @@ public final class ModelImporter {
       }
       modifier = hasReferenceConditioning ? .kontext : .none
       inputDim = 32
-      expectedTotalAccess = 526 + (hasReferenceConditioning ? 3 : 0)
       isDiffusersFormat = stateDict.keys.contains {
         $0.contains("layers.33.attention.to_q.weight")
       }
+      // `interrupt()` counts every tensor read, every name written, and once more for each tensor
+      // written under a single name. Over 34 layers, the official file's 458 tensors (461 with
+      // reference conditioning) are written under 730 names (733), as each layer's fused QKV splits
+      // into 3 and its adaLN modulation weight and bias into 4 each; diffusers' 526 tensors (529)
+      // have Q, K and V apart. Reference conditioning adds 3 tensors, each counted 3 times.
+      expectedTotalAccess =
+        (isDiffusersFormat ? 526 + 730 + 526 - 34 * 2 : 458 + 730 + 458 - 34 * 3)
+        + (hasReferenceConditioning ? 9 : 0)
     } else if isKrea2 {
       modelVersion = .krea2
       modifier = .none
