@@ -4995,7 +4995,8 @@ extension LocalImageGenerator {
       && configuration.hiresFixStartWidth < configuration.startWidth
       && configuration.hiresFixStartHeight < configuration.startHeight
     // The first pass samples at the Hires Fix start size when there is a second pass, which
-    // matters to schedules that follow the output's pixel count (Ideogram 4.6 dev's).
+    // matters to schedules that follow the output's pixel count (Ideogram 4.6 dev's). The second
+    // pass samples at the full size, so its start step comes from the full-size schedule.
     func firstPassSampler(width: UInt16, height: UInt16) -> any Sampler<
       FloatType, UNetWrapper<FloatType>
     > {
@@ -5031,17 +5032,15 @@ extension LocalImageGenerator {
         of: FloatType.self
       ).ordering(referenceOrder)
     }
-    let hiresFixSampler =
-      hiresFixSized
-      ? firstPassSampler(
-        width: configuration.hiresFixStartWidth, height: configuration.hiresFixStartHeight)
-      : firstPassSampler(width: configuration.startWidth, height: configuration.startHeight)
-    let initTimestep = hiresFixSampler.timestep(for: hiresFixStrength, sampling: sampling)
+    let fullSizeSampler = firstPassSampler(
+      width: configuration.startWidth, height: configuration.startHeight)
+    let initTimestep = fullSizeSampler.timestep(for: hiresFixStrength, sampling: sampling)
     let hiresFixEnabled = hiresFixSized && initTimestep.startStep > 0
     let sampler =
-      hiresFixSized && !hiresFixEnabled
-      ? firstPassSampler(width: configuration.startWidth, height: configuration.startHeight)
-      : hiresFixSampler
+      hiresFixEnabled
+      ? firstPassSampler(
+        width: configuration.hiresFixStartWidth, height: configuration.hiresFixStartHeight)
+      : fullSizeSampler
     let firstPassStartWidth: Int
     let firstPassStartHeight: Int
     let firstPassChannels: Int
