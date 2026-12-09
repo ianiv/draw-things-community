@@ -133,6 +133,29 @@ swift_test(
 )
 
 swift_test(
+    name = "Ideogram4Tests",
+    srcs = ["Tests/Ideogram4Tests.swift"],
+    deps = [
+        ":SwiftDiffusion",
+        "@s4nnc//nnc",
+    ],
+)
+
+swift_test(
+    name = "Ideogram4FixedTests",
+    srcs = ["Tests/Ideogram4FixedTests.swift"],
+    tags = [
+        "manual",
+        "requires-gpu",
+    ],
+    deps = [
+        ":SwiftDiffusion",
+        ":Mappings",
+        "@s4nnc//nnc",
+    ],
+)
+
+swift_test(
     name = "SamplerTests",
     srcs = ["Tests/SamplerTests.swift"],
     tags = [

@@ -636,8 +636,14 @@ extension UNetFixedEncoder {
     case .ideogram4:
       let c0 = textEncoding[0]
       let featureLength = c0.shape[2]
+      // Ideogram 4.6 dev: no unconditional transformer, the reference indicator on every token,
+      // and reference images as tokens after the text. They need one context per run, so they
+      // are left out when CFG runs (it doesn't for 4.6, `isCfgEnabled`).
+      let hasReferenceConditioning = Ideogram4HasReferenceConditioning(
+        graph: graph, filePath: filePath)
+      let references = hasReferenceConditioning && !isCfgEnabled ? referenceImages : []
       let useUnconditionalDiT =
-        isCfgEnabled && zeroNegativePrompt
+        !hasReferenceConditioning && isCfgEnabled && zeroNegativePrompt
         && Ideogram4HasUnconditionalDiT(graph: graph, filePath: filePath)
       let textLength =
         useUnconditionalDiT
@@ -673,6 +679,35 @@ extension UNetFixedEncoder {
         Ideogram4IndicatorIDs(textLength: textLength, imageLength: 0).toGPU(0))
       let imageIndicatorIDs = graph.variable(
         Ideogram4IndicatorIDs(textLength: 0, imageLength: imageLength).toGPU(0))
+      var referenceInputs = [DynamicGraph.AnyTensor]()
+      if hasReferenceConditioning {
+        referenceInputs.append(
+          graph.variable(Ideogram4IndicatorIDs(textLength: imageLength, imageLength: 0).toGPU(0)))
+      }
+      let referenceGrids = references.map { (height: $0.shape[1] / 4, width: $0.shape[2] / 4) }
+      if !references.isEmpty {
+        let tokens = references.map { Ideogram4ReferenceTokens($0) }
+        let referenceLength = tokens.reduce(0) { $0 + $1.shape[0] }
+        let tokenChannels = tokens[0].shape[1]
+        var referenceTokens = graph.variable(
+          .GPU(0), .HWC(batchSize, referenceLength, tokenChannels), of: FloatType.self)
+        for i in 0..<batchSize {
+          var offset = 0
+          for token in tokens {
+            let count = token.shape[0]
+            referenceTokens[i..<(i + 1), offset..<(offset + count), 0..<tokenChannels] =
+              token.reshaped(.HWC(1, count, tokenChannels))
+            offset += count
+          }
+        }
+        referenceInputs += [
+          referenceTokens,
+          graph.variable(
+            Ideogram4IndicatorIDs(textLength: 0, imageLength: referenceLength).toGPU(0)),
+          graph.variable(
+            Ideogram4IndicatorIDs(textLength: referenceLength, imageLength: 0).toGPU(0)),
+        ]
+      }
       let unetFixed: Model
       let (rankOfLoRA, filesRequireMerge) = LoRALoader.rank(
         graph, of: lora.map { $0.file }, modelFile: filePath)
@@ -686,17 +721,19 @@ extension UNetFixedEncoder {
         let keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
         configuration.keys = keys
         (_, unetFixed) = LoRAIdeogram4Fixed(
-          timesteps: timesteps.count, LoRAConfiguration: configuration)
+          timesteps: timesteps.count, hasReferenceConditioning: hasReferenceConditioning,
+          hasReferences: !references.isEmpty, LoRAConfiguration: configuration)
       } else {
-        (_, unetFixed) = Ideogram4Fixed(timesteps: timesteps.count)
+        (_, unetFixed) = Ideogram4Fixed(
+          timesteps: timesteps.count, hasReferenceConditioning: hasReferenceConditioning,
+          hasReferences: !references.isEmpty)
       }
       unetFixed.maxConcurrency = .limit(4)
-      let fixedInputs: [DynamicGraph.AnyTensor] = [
-        c, textIndicatorIDs, imageIndicatorIDs, timeEmbeds,
-      ]
+      let fixedInputs: [DynamicGraph.AnyTensor] =
+        [c, textIndicatorIDs, imageIndicatorIDs] + referenceInputs + [timeEmbeds]
       unetFixed.compile(inputs: fixedInputs)
-      let loadedFromWeightsCache = weightsCache.detach(
-        "\(filePath):[fixed]", to: unetFixed.parameters)
+      let fixedCacheKey = "\(filePath):[fixed]" + (references.isEmpty ? "" : ":ref")
+      let loadedFromWeightsCache = weightsCache.detach(fixedCacheKey, to: unetFixed.parameters)
       graph.openStore(
         filePath, flags: .readOnly, externalStore: TensorData.externalStore(filePath: filePath)
       ) { store in
@@ -761,10 +798,10 @@ extension UNetFixedEncoder {
         }
       }
       let fixedConditions = unetFixed(
-        inputs: c, [textIndicatorIDs, imageIndicatorIDs, timeEmbeds]
+        inputs: c, Array(fixedInputs[1...])
       ).map { $0.as(of: FloatType.self) }
       if lora.isEmpty || (shouldRunLoRASeparately && filesRequireMerge.isEmpty) {
-        weightsCache.attach("\(filePath):[fixed]", from: unetFixed.parameters)
+        weightsCache.attach(fixedCacheKey, from: unetFixed.parameters)
       }
       let maxTextLength =
         useUnconditionalDiT
@@ -772,7 +809,8 @@ extension UNetFixedEncoder {
         : (isCfgEnabled ? max(tokenLengthUncond, tokenLengthCond) : tokenLengthCond)
       let rotary = graph.variable(
         Ideogram4RotaryPositionEmbedding(
-          textLength: maxTextLength, gridHeight: h, gridWidth: w, of: FloatType.self
+          textLength: maxTextLength, gridHeight: h, gridWidth: w, referenceGrids: referenceGrids,
+          of: FloatType.self
         ).toGPU(0))
       let conditionalConditions =
         [fixedConditions[0], fixedConditions[1], rotary] + Array(fixedConditions[2...])

@@ -83,6 +83,19 @@ swift_test(
 )
 
 swift_test(
+    name = "Ideogram4SamplerTests",
+    srcs = ["Tests/Ideogram4SamplerTests.swift"],
+    deps = [
+        ":LocalImageGenerator",
+        "//Libraries/DataModels",
+        "//Libraries/SwiftDiffusion",
+        "//Libraries/SwiftDiffusion:SwiftDiffusionWrapper",
+        "//Libraries/WeightsCache",
+        "@s4nnc//nnc",
+    ],
+)
+
+swift_test(
     name = "LongCatAvatarTests",
     srcs = ["Tests/LongCatAvatarTests.swift"],
     deps = [

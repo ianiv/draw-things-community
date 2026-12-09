@@ -153,7 +153,7 @@ extension LocalImageGenerator {
     tiledDiffusion: TiledConfiguration, teaCache: TeaCacheConfiguration,
     causalInference: (Int, pad: Int), cfgZeroStar: CfgZeroStarConfiguration,
     isBF16: Bool, weightsCache: WeightsCache, scheduler: Denoiser.Scheduler = .samplerDefault,
-    selfRefine: SelfRefine.Configuration? = nil, of: FloatType.Type
+    selfRefine: SelfRefine.Configuration? = nil, imagePixels: Int? = nil, of: FloatType.Type
   ) -> any Sampler<FloatType, UNetWrapper<FloatType>> {
     // Self-Refine runs on the samplers that support it, for image models that run the ComfyUI
     // samplers (not Würstchen or MiniMax H3), not SeedVR2, and not with TeaCache: its skip test
@@ -180,7 +180,8 @@ extension LocalImageGenerator {
         stochasticSamplingGamma: stochasticSamplingGamma, conditioning: conditioning,
         parameterization: parameterization, tiledDiffusion: tiledDiffusion, teaCache: teaCache,
         causalInference: causalInference, cfgZeroStar: cfgZeroStar, isBF16: isBF16,
-        weightsCache: weightsCache, scheduler: scheduler, of: FloatType.self
+        weightsCache: weightsCache, scheduler: scheduler, imagePixels: imagePixels,
+        of: FloatType.self
       ).refining(selfRefine)
     }
     // The ComfyUI samplers don't run on Würstchen's cosine schedule or on MiniMax H3's joint video
@@ -204,7 +205,8 @@ extension LocalImageGenerator {
         stochasticSamplingGamma: stochasticSamplingGamma, conditioning: conditioning,
         parameterization: parameterization, tiledDiffusion: tiledDiffusion, teaCache: teaCache,
         causalInference: causalInference, cfgZeroStar: cfgZeroStar, isBF16: isBF16,
-        weightsCache: weightsCache, scheduler: scheduler, of: FloatType.self)
+        weightsCache: weightsCache, scheduler: scheduler, imagePixels: imagePixels,
+        of: FloatType.self)
     }
     let usesSolAttention =
       usesSolAttention && (version == .minimaxH3 || version == .minimaxH3Image)
@@ -366,6 +368,39 @@ extension LocalImageGenerator {
           parameterization, objective: objective,
           grids: h3ImageGrids.isEmpty ? MiniMaxH3Layout.hyperFlowSigmaGrids : h3ImageGrids,
           stretchesFinestGrid: !h3ImageGrids.isEmpty),
+        weightsCache: weightsCache)
+    }
+    // Ideogram 4.6 dev's own sampler, `V4_6_TURBO_12` (sampler_configs.py): Euler steps on a
+    // logit-normal schedule whose mean follows the output's pixel count. DDIM Trailing is Euler
+    // on flow models, so it runs as that; other samplers and schedulers keep their own schedules.
+    if version == .ideogram4 && type == .dDIMTrailing && scheduler == .samplerDefault,
+      let imagePixels, imagePixels > 0,
+      Ideogram4HasReferenceConditioning(graph: DynamicGraph(), filePath: filePath)
+    {
+      return DDIMSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LogitNormalDiscretization>(
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
+        dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
+        activationQkScaling: activationQkScaling,
+        activationProjScaling: activationProjScaling,
+        activationFfnProjUpScaling: activationFfnProjUpScaling,
+        activationFfnScaling: activationFfnScaling,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
+        upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
+        injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
+        injectAttentionKV: injectAttentionKV,
+        injectIPAdapterLengths: injectIPAdapterLengths, lora: lora,
+        classifierFreeGuidance: isCfgEnabled, isGuidanceEmbedEnabled: isGuidanceEmbedEnabled,
+        isQuantizedModel: isQuantizedModel,
+        canRunLoRASeparately: canRunLoRASeparately, deviceProperties: deviceProperties,
+        conditioning: conditioning,
+        tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
+        cfgZeroStar: cfgZeroStar, isBF16: isBF16,
+        discretization: Denoiser.LogitNormalDiscretization(
+          parameterization, objective: objective,
+          mean: Denoiser.LogitNormalDiscretization.ideogram4_6Mean(pixels: imagePixels),
+          std: Denoiser.LogitNormalDiscretization.ideogram4_6Std),
         weightsCache: weightsCache)
     }
     if scheduler != .samplerDefault {
@@ -1650,9 +1685,14 @@ extension LocalImageGenerator {
       denoiserParameterization = .rf(rf)
     }
     let shift: Double
+    // Ideogram 4.6 dev's schedule already follows the resolution
+    // (`Denoiser.LogitNormalDiscretization`), so Shift applies on its own.
     if ModelZoo.isResolutionDependentShiftAvailable(
       modelVersion, isConsistencyModel: ModelZoo.isConsistencyModelForModel(file)),
-      configuration.resolutionDependentShift
+      configuration.resolutionDependentShift,
+      modelVersion != .ideogram4
+        || !Ideogram4HasReferenceConditioning(
+          graph: DynamicGraph(), filePath: ModelZoo.filePathForModelDownloaded(file))
     {
       let tiledWidth =
         configuration.tiledDiffusion
@@ -2366,10 +2406,13 @@ extension LocalImageGenerator {
         paddingLength: paddedTextEncodingLength)
       return result
     case .ideogram4:
+      // Ideogram 4.6 dev opens no assistant turn when the prompt comes with reference images
+      // (pipeline_ideogram4_6.py `_build_inputs`, `add_generation_prompt=not images`).
+      let assistant = modifier == .kontext && images > 0 ? "" : "<|im_start|>assistant\n"
       let promptWithTemplate =
-        "<|im_start|>user\n\(text)<|im_end|>\n<|im_start|>assistant\n"
+        "<|im_start|>user\n\(text)<|im_end|>\n\(assistant)"
       let negativePromptWithTemplate =
-        "<|im_start|>user\n\(negativeText)<|im_end|>\n<|im_start|>assistant\n"
+        "<|im_start|>user\n\(negativeText)<|im_end|>\n\(assistant)"
       return tokenize(
         graph: graph, tokenizer: tokenizerQwen3, text: promptWithTemplate,
         negativeText: negativePromptWithTemplate,
@@ -4120,8 +4163,31 @@ extension LocalImageGenerator {
         .ssd1b, .svdI2v, .wurstchenStageB, .wurstchenStageC, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
         .hiDreamI1, .hiDreamO1, .wan22_5b, .zImage, .ernieImage, .cosmos2_5_2b,
         .cosmos2_5_2_9b, .seedvr2_3b,
-        .seedvr2_7b, .ideogram4, .krea2, .minimaxH3:
+        .seedvr2_7b, .krea2, .minimaxH3:
         return (nil, [])
+      case .ideogram4:
+        // Ideogram 4.6 dev: every picture (the canvas first, then the moodboard) is a reference.
+        // Each is encoded at `Ideogram4ReferenceSize` (the app resizes them there with bicubic
+        // first, as the reference pipeline does; anything else is resized here, bilinear), and
+        // its mean latent scaled like the model's own latents
+        // (pipeline_ideogram4_6.py `_encode_reference_image`).
+        let images =
+          (image.map { [$0] } ?? [])
+          + shuffles.filter { $0.1 > 0 }.map { graph.variable($0.0.toGPU(0)) }
+        let encoded = images.map { source in
+          let shape = source.shape
+          var image = source[0..<1, 0..<shape[1], 0..<shape[2], 0..<3].copied()
+          let size = Ideogram4ReferenceSize(width: shape[2], height: shape[1])
+          if size.height != shape[1] || size.width != shape[2] {
+            image = Upsample(
+              .bilinear, widthScale: Float(size.width) / Float(shape[2]),
+              heightScale: Float(size.height) / Float(shape[1]))(image)
+          }
+          let encoded = firstStage.encode(image, encoder: nil, cancellation: { _ in }).0
+          return firstStage.scale(
+            encoded[0..<1, 0..<encoded.shape[1], 0..<encoded.shape[2], 0..<32].copied())
+        }
+        return (nil, encoded)
       case .minimaxH3Image:
         // Every picture (the canvas first, then the moodboard) is a reference latent. The VAE
         // sees each with its short edge within 1,024 to 2,048 pixels (ComfyUI's
@@ -4925,7 +4991,9 @@ extension LocalImageGenerator {
       conditioning: conditioning, parameterization: denoiserParameterization,
       tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
       cfgZeroStar: cfgZeroStar, isBF16: isBF16, weightsCache: weightsCache,
-      scheduler: scheduler, selfRefine: selfRefine, of: FloatType.self
+      scheduler: scheduler, selfRefine: selfRefine,
+      imagePixels: Int(configuration.startWidth) * 64 * Int(configuration.startHeight) * 64,
+      of: FloatType.self
     ).ordering(referenceOrder)
     let initTimestep = sampler.timestep(for: hiresFixStrength, sampling: sampling)
     let hiresFixEnabled =
@@ -6014,7 +6082,9 @@ extension LocalImageGenerator {
         conditioning: conditioning, parameterization: denoiserParameterization,
         tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
         cfgZeroStar: cfgZeroStar, isBF16: isBF16, weightsCache: weightsCache,
-        scheduler: scheduler, of: FloatType.self
+        scheduler: scheduler,
+        imagePixels: Int(configuration.startWidth) * 64 * Int(configuration.startHeight) * 64,
+        of: FloatType.self
       ).ordering(referenceOrder)
       let startStep: (integral: Int, fractional: Float)
       let xEnc: DynamicGraph.Tensor<FloatType>
@@ -6544,7 +6614,9 @@ extension LocalImageGenerator {
       conditioning: conditioning, parameterization: denoiserParameterization,
       tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
       cfgZeroStar: cfgZeroStar, isBF16: isBF16, weightsCache: weightsCache,
-      scheduler: scheduler, selfRefine: selfRefine, of: FloatType.self)
+      scheduler: scheduler, selfRefine: selfRefine,
+      imagePixels: Int(configuration.startWidth) * 64 * Int(configuration.startHeight) * 64,
+      of: FloatType.self)
     let initTimestep = sampler.timestep(for: strength, sampling: sampling)
     guard
       initTimestep.startStep > 0 || modelVersion == .svdI2v || modelVersion == .seedvr2_3b
@@ -8169,7 +8241,9 @@ extension LocalImageGenerator {
       conditioning: conditioning, parameterization: denoiserParameterization,
       tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
       cfgZeroStar: cfgZeroStar, isBF16: isBF16, weightsCache: weightsCache,
-      scheduler: scheduler, selfRefine: selfRefine, of: FloatType.self)
+      scheduler: scheduler, selfRefine: selfRefine,
+      imagePixels: Int(configuration.startWidth) * 64 * Int(configuration.startHeight) * 64,
+      of: FloatType.self)
     let initTimestep = sampler.timestep(for: strength, sampling: sampling)
     let graph = DynamicGraph()
     if externalOnDemand
@@ -9142,7 +9216,9 @@ extension LocalImageGenerator {
       conditioning: conditioning, parameterization: denoiserParameterization,
       tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
       cfgZeroStar: cfgZeroStar, isBF16: isBF16, weightsCache: weightsCache,
-      scheduler: scheduler, selfRefine: selfRefine, of: FloatType.self)
+      scheduler: scheduler, selfRefine: selfRefine,
+      imagePixels: Int(configuration.startWidth) * 64 * Int(configuration.startHeight) * 64,
+      of: FloatType.self)
     let initTimestep = sampler.timestep(for: strength, sampling: sampling)
     let graph = DynamicGraph()
     if externalOnDemand

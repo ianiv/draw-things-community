@@ -15,6 +15,35 @@ func Ideogram4HasUnconditionalDiT(graph: DynamicGraph, filePath: String) -> Bool
   return hasUnconditionalDiT
 }
 
+private let ideogram4ReferenceConditioningLock = NSLock()
+nonisolated(unsafe) private var ideogram4ReferenceConditioningCache = [String: Bool]()
+
+/// Whether the file is Ideogram 4.6 dev: the 4.0 transformer plus a reference latent projection
+/// and a reference indicator embedding (modeling_ideogram4_6.py `Ideogram4_6Transformer`). Both
+/// share `.ideogram4`, so the graph, the sampler and the importer tell them apart by this. Cached
+/// per path and modification date, as samplers and encoders ask on every run. Reads only the
+/// tensor's metadata, so quantized and external-store files answer too.
+public func Ideogram4HasReferenceConditioning(graph: DynamicGraph, filePath: String) -> Bool {
+  let modified =
+    (try? FileManager.default.attributesOfItem(atPath: filePath)[.modificationDate] as? Date)?
+    .timeIntervalSince1970 ?? 0
+  let key = "\(filePath)@\(modified)"
+  ideogram4ReferenceConditioningLock.lock()
+  let cached = ideogram4ReferenceConditioningCache[key]
+  ideogram4ReferenceConditioningLock.unlock()
+  if let cached { return cached }
+  var hasReferenceConditioning = false
+  graph.openStore(
+    filePath, flags: .readOnly, externalStore: TensorData.externalStore(filePath: filePath)
+  ) { store in
+    hasReferenceConditioning = store.read(like: "__dit__[t-ref_latent_proj-0-0]") != nil
+  }
+  ideogram4ReferenceConditioningLock.lock()
+  ideogram4ReferenceConditioningCache[key] = hasReferenceConditioning
+  ideogram4ReferenceConditioningLock.unlock()
+  return hasReferenceConditioning
+}
+
 public func Ideogram4TimeEmbedding<FloatType: TensorNumeric & BinaryFloatingPoint>(
   timestep: Float, dim: Int = 4_608, of dataType: FloatType.Type = FloatType.self
 ) -> Tensor<FloatType> {
@@ -29,43 +58,104 @@ public func Ideogram4TimeEmbedding<FloatType: TensorNumeric & BinaryFloatingPoin
   return embedding
 }
 
+/// The (t, h, w) rotary positions of reference tokens that follow `textLength` text tokens,
+/// pipeline_ideogram4_6.py `_reference_position_ids`: reference k's token at row i, column j sits
+/// at (T + o_k, T + o_k + i, T + o_k + j), where o_0 = 0 and each reference starts one past the
+/// previous one's block, o_(k+1) = o_k + 1 + max(height_k, width_k), as Qwen-VL mRoPE places
+/// images after a vision-start token each. Row-major within each reference, references in order.
+public func Ideogram4ReferencePositionIDs(
+  textLength: Int, referenceGrids: [(height: Int, width: Int)]
+) -> [(t: Int, h: Int, w: Int)] {
+  var positions = [(t: Int, h: Int, w: Int)]()
+  positions.reserveCapacity(referenceGrids.reduce(0) { $0 + $1.height * $1.width })
+  var offset = textLength
+  for grid in referenceGrids {
+    for i in 0..<grid.height {
+      for j in 0..<grid.width {
+        positions.append((t: offset, h: offset + i, w: offset + j))
+      }
+    }
+    offset += 1 + max(grid.height, grid.width)
+  }
+  return positions
+}
+
+/// Rotary rows for the DiT's token order: the image tokens, then the text tokens, then the
+/// reference tokens of Ideogram 4.6 dev (`Ideogram4ReferencePositionIDs`). Attention is full and
+/// position only enters through these rows, so the order differs from the reference pipeline's
+/// [text][references][image] without changing the result. The 256-dimension head rotates 128
+/// frequency pairs; the first 60 interleave the three axes (h at k % 3 == 1, w at k % 3 == 2,
+/// modeling_ideogram4_6.py `Ideogram4_6MRoPE`) and the rest take t.
 public func Ideogram4RotaryPositionEmbedding<FloatType: TensorNumeric & BinaryFloatingPoint>(
-  textLength: Int, gridHeight: Int, gridWidth: Int, of dataType: FloatType.Type = FloatType.self
+  textLength: Int, gridHeight: Int, gridWidth: Int,
+  referenceGrids: [(height: Int, width: Int)] = [], of dataType: FloatType.Type = FloatType.self
 ) -> Tensor<FloatType> {
   let headDim = 256
   let half = headDim / 2
   let theta: Double = 5_000_000
   let imagePositionOffset = 65_536
   let imageLength = gridHeight * gridWidth
+  let referencePositions = Ideogram4ReferencePositionIDs(
+    textLength: textLength, referenceGrids: referenceGrids)
   var rotary = Tensor<FloatType>(
-    .CPU, .NHWC(1, imageLength + textLength, 1, headDim))
+    .CPU, .NHWC(1, imageLength + textLength + referencePositions.count, 1, headDim))
+  func fill(_ row: Int, t: Int, h: Int, w: Int) {
+    for k in 0..<half {
+      let position: Int
+      if k < 60 && k % 3 == 1 {
+        position = h
+      } else if k < 60 && k % 3 == 2 {
+        position = w
+      } else {
+        position = t
+      }
+      let angle = Double(position) / pow(theta, Double(k * 2) / Double(headDim))
+      rotary[0, row, 0, k * 2] = FloatType(cos(angle))
+      rotary[0, row, 0, k * 2 + 1] = FloatType(sin(angle))
+    }
+  }
   for y in 0..<gridHeight {
     for x in 0..<gridWidth {
-      let i = y * gridWidth + x
-      for k in 0..<half {
-        let position: Int
-        if k < 60 && k % 3 == 1 {
-          position = imagePositionOffset + y
-        } else if k < 60 && k % 3 == 2 {
-          position = imagePositionOffset + x
-        } else {
-          position = imagePositionOffset
-        }
-        let angle = Double(position) / pow(theta, Double(k * 2) / Double(headDim))
-        rotary[0, i, 0, k * 2] = FloatType(cos(angle))
-        rotary[0, i, 0, k * 2 + 1] = FloatType(sin(angle))
-      }
+      fill(
+        y * gridWidth + x, t: imagePositionOffset, h: imagePositionOffset + y,
+        w: imagePositionOffset + x)
     }
   }
   for i in 0..<textLength {
-    let offset = imageLength + i
-    for k in 0..<half {
-      let angle = Double(i) / pow(theta, Double(k * 2) / Double(headDim))
-      rotary[0, offset, 0, k * 2] = FloatType(cos(angle))
-      rotary[0, offset, 0, k * 2 + 1] = FloatType(sin(angle))
-    }
+    fill(imageLength + i, t: i, h: i, w: i)
+  }
+  for (i, position) in referencePositions.enumerated() {
+    fill(imageLength + textLength + i, t: position.t, h: position.h, w: position.w)
   }
   return rotary
+}
+
+/// The size a reference image is encoded at, pipeline_ideogram4_6.py `_snap_reference_size`:
+/// scaled down (never up) to at most 4096² pixels, then each side truncated to a multiple of 32
+/// pixels (one reference token covers 32 x 32), at least 32.
+public func Ideogram4ReferenceSize(width: Int, height: Int) -> (width: Int, height: Int) {
+  let maxPixels = Double(4_096 * 4_096)
+  let scale = min(1, (maxPixels / Double(max(width * height, 1))).squareRoot())
+  let snappedWidth = max(32, Int(Double(width) * scale) / 32 * 32)
+  let snappedHeight = max(32, Int(Double(height) * scale) / 32 * 32)
+  return (width: snappedWidth, height: snappedHeight)
+}
+
+/// One reference image's tokens from its scaled latent ([1, 4 gh, 4 gw, C], after
+/// `FirstStage.scale`): each 4 x 4 patch becomes one token of 16 C values ordered (row, column,
+/// channel), channel fastest, giving [gh * gw, 16 C]. pipeline_ideogram4_6.py
+/// `_encode_reference_image` packs the reference the same way.
+public func Ideogram4ReferenceTokens<FloatType: TensorNumeric & BinaryFloatingPoint>(
+  _ latent: DynamicGraph.Tensor<FloatType>
+) -> DynamicGraph.Tensor<FloatType> {
+  let shape = latent.shape
+  precondition(shape.count == 4 && shape[0] == 1 && shape[1] % 4 == 0 && shape[2] % 4 == 0)
+  let gridHeight = shape[1] / 4
+  let gridWidth = shape[2] / 4
+  let channels = shape[3]
+  // Each patch row's 4 pixels x C channels are already contiguous, so a 4-dimension permute does.
+  return latent.reshaped(.NHWC(gridHeight, 4, gridWidth, 4 * channels))
+    .permuted(0, 2, 1, 3).contiguous().reshaped(.WC(gridHeight * gridWidth, 16 * channels))
 }
 
 public func Ideogram4IndicatorIDs(textLength: Int, imageLength: Int) -> Tensor<Int32> {
@@ -238,30 +328,81 @@ private func Ideogram4BlockFixed(prefix: String) -> (ModelWeightMapper, Model) {
   return (mapper, Model([adaln], [scaleMSA, gateMSA, scaleMLP, gateMLP]))
 }
 
-public func Ideogram4Fixed(timesteps: Int, hasTextConditioning: Bool = true) -> (
+/// The conditions every DiT step shares: the context (text, then Ideogram 4.6 dev's reference
+/// tokens), the image indicator, each block's modulations and the final scale.
+///
+/// Inputs, in order: text features [B, T, 13 * 4096] and text indicator ids (T zeros), when
+/// `hasTextConditioning`; the image indicator ids (I ones); for 4.6 (`hasReferenceConditioning`)
+/// the image's reference indicator ids (I zeros); with `hasReferences`, the reference tokens
+/// [B, R, 512] (`Ideogram4ReferenceTokens`), their reference indicator ids (R ones) and their
+/// image indicator ids (R zeros); then the timestep embeddings.
+///
+/// 4.6 sums both indicator embeddings into every token (modeling_ideogram4_6.py
+/// `Ideogram4_6Transformer.forward`): `embed_image_indicator` is 1 on output tokens and 0
+/// elsewhere, `reference_latent_indicator` 1 on reference tokens and 0 elsewhere, so text-to-image
+/// runs need the second embedding too. Reference tokens go through `ref_latent_proj` and follow
+/// the text in the context.
+public func Ideogram4Fixed(
+  timesteps: Int, hasTextConditioning: Bool = true, hasReferenceConditioning: Bool = false,
+  hasReferences: Bool = false
+) -> (
   ModelWeightMapper, Model
 ) {
   precondition(timesteps > 0)
+  precondition(!hasReferences || (hasReferenceConditioning && hasTextConditioning))
   let imageIndicatorIDs = Input()
   let tEmbed = Input()
 
   let indicatorEmbedding = Embedding(
     FloatType.self, vocabularySize: 2, embeddingSize: 4_608, name: "indicator_embedding")
+  let referenceIndicatorEmbedding: Embedding? =
+    hasReferenceConditioning
+    ? Embedding(
+      FloatType.self, vocabularySize: 2, embeddingSize: 4_608,
+      name: "reference_indicator_embedding") : nil
+  let referenceProj: Dense? = hasReferences ? Dense(count: 4_608, name: "ref_latent_proj") : nil
   let llmNorm = RMSNorm(epsilon: 1e-6, axis: [2], name: "llm_cond_norm")
   let llmProj = Dense(count: 4_608, name: "llm_cond_proj")
-  let imageIndicator = indicatorEmbedding(imageIndicatorIDs)
+  var imageIndicator = indicatorEmbedding(imageIndicatorIDs)
+  let imageReferenceIndicatorIDs: Input? = hasReferenceConditioning ? Input() : nil
+  if let referenceIndicatorEmbedding, let imageReferenceIndicatorIDs {
+    imageIndicator = imageIndicator + referenceIndicatorEmbedding(imageReferenceIndicatorIDs)
+  }
 
-  let inputs: [Model.IO]
+  var inputs: [Model.IO]
   var outs: [Model.IO]
   if hasTextConditioning {
     let textFeatures = Input()
     let textIndicatorIDs = Input()
-    let textIndicator = indicatorEmbedding(textIndicatorIDs).reshaped([1, -1, 4_608])
-    let textOut = llmProj(llmNorm(textFeatures)) + textIndicator
-    inputs = [textFeatures, textIndicatorIDs, imageIndicatorIDs, tEmbed]
+    var textIndicator = indicatorEmbedding(textIndicatorIDs)
+    if let referenceIndicatorEmbedding {
+      textIndicator = textIndicator + referenceIndicatorEmbedding(textIndicatorIDs)
+    }
+    var textOut = llmProj(llmNorm(textFeatures)) + textIndicator.reshaped([1, -1, 4_608])
+    inputs = [textFeatures, textIndicatorIDs, imageIndicatorIDs]
+    if let imageReferenceIndicatorIDs {
+      inputs.append(imageReferenceIndicatorIDs)
+    }
+    if let referenceProj, let referenceIndicatorEmbedding {
+      let referenceTokens = Input()
+      let referenceIndicatorIDs = Input()
+      let referenceImageIndicatorIDs = Input()
+      let referenceIndicator =
+        referenceIndicatorEmbedding(referenceIndicatorIDs)
+        + indicatorEmbedding(referenceImageIndicatorIDs)
+      let referenceOut =
+        referenceProj(referenceTokens) + referenceIndicator.reshaped([1, -1, 4_608])
+      textOut = Functional.concat(axis: 1, textOut, referenceOut)
+      inputs += [referenceTokens, referenceIndicatorIDs, referenceImageIndicatorIDs]
+    }
+    inputs.append(tEmbed)
     outs = [textOut, imageIndicator]
   } else {
-    inputs = [imageIndicatorIDs, tEmbed]
+    inputs = [imageIndicatorIDs]
+    if let imageReferenceIndicatorIDs {
+      inputs.append(imageReferenceIndicatorIDs)
+    }
+    inputs.append(tEmbed)
     outs = [imageIndicator]
   }
 
@@ -285,6 +426,13 @@ public func Ideogram4Fixed(timesteps: Int, hasTextConditioning: Bool = true) -> 
       mapping.merge(blockMapper(format)) { v, _ in v }
     }
     mapping["embed_image_indicator.weight"] = [indicatorEmbedding.weight.name]
+    if let referenceIndicatorEmbedding {
+      mapping["reference_latent_indicator.weight"] = [referenceIndicatorEmbedding.weight.name]
+    }
+    if let referenceProj {
+      mapping["ref_latent_proj.weight"] = [referenceProj.weight.name]
+      mapping["ref_latent_proj.bias"] = [referenceProj.bias.name]
+    }
     if hasTextConditioning {
       mapping["llm_cond_norm.weight"] = [llmNorm.weight.name]
       mapping["llm_cond_proj.weight"] = [llmProj.weight.name]
@@ -541,10 +689,13 @@ private func LoRAIdeogram4BlockFixed(
   return (mapper, Model([adaln], [scaleMSA, gateMSA, scaleMLP, gateMLP]))
 }
 
+/// `Ideogram4Fixed` with LoRA layers, for text conditioning; takes the same inputs.
 public func LoRAIdeogram4Fixed(
-  timesteps: Int, LoRAConfiguration: LoRANetworkConfiguration
+  timesteps: Int, hasReferenceConditioning: Bool = false, hasReferences: Bool = false,
+  LoRAConfiguration: LoRANetworkConfiguration
 ) -> (ModelWeightMapper, Model) {
   precondition(timesteps > 0)
+  precondition(!hasReferences || hasReferenceConditioning)
   let textFeatures = Input()
   let textIndicatorIDs = Input()
   let imageIndicatorIDs = Input()
@@ -552,12 +703,42 @@ public func LoRAIdeogram4Fixed(
 
   let indicatorEmbedding = Embedding(
     FloatType.self, vocabularySize: 2, embeddingSize: 4_608, name: "indicator_embedding")
+  let referenceIndicatorEmbedding: Embedding? =
+    hasReferenceConditioning
+    ? Embedding(
+      FloatType.self, vocabularySize: 2, embeddingSize: 4_608,
+      name: "reference_indicator_embedding") : nil
   let llmNorm = RMSNorm(epsilon: 1e-6, axis: [2], name: "llm_cond_norm")
   let llmProj = LoRADense(
     count: 4_608, configuration: LoRAConfiguration, index: 0, name: "llm_cond_proj")
-  let textIndicator = indicatorEmbedding(textIndicatorIDs).reshaped([1, -1, 4_608])
-  let textOut = llmProj(llmNorm(textFeatures)) + textIndicator
-  let imageIndicator = indicatorEmbedding(imageIndicatorIDs)
+  var textIndicator = indicatorEmbedding(textIndicatorIDs)
+  if let referenceIndicatorEmbedding {
+    textIndicator = textIndicator + referenceIndicatorEmbedding(textIndicatorIDs)
+  }
+  var textOut = llmProj(llmNorm(textFeatures)) + textIndicator.reshaped([1, -1, 4_608])
+  var imageIndicator = indicatorEmbedding(imageIndicatorIDs)
+  var inputs: [Model.IO] = [textFeatures, textIndicatorIDs, imageIndicatorIDs]
+  if let referenceIndicatorEmbedding {
+    let imageReferenceIndicatorIDs = Input()
+    imageIndicator = imageIndicator + referenceIndicatorEmbedding(imageReferenceIndicatorIDs)
+    inputs.append(imageReferenceIndicatorIDs)
+  }
+  let referenceProj: Model? =
+    hasReferences
+    ? LoRADense(
+      count: 4_608, configuration: LoRAConfiguration, index: 0, name: "ref_latent_proj") : nil
+  if let referenceProj, let referenceIndicatorEmbedding {
+    let referenceTokens = Input()
+    let referenceIndicatorIDs = Input()
+    let referenceImageIndicatorIDs = Input()
+    let referenceIndicator =
+      referenceIndicatorEmbedding(referenceIndicatorIDs)
+      + indicatorEmbedding(referenceImageIndicatorIDs)
+    let referenceOut = referenceProj(referenceTokens) + referenceIndicator.reshaped([1, -1, 4_608])
+    textOut = Functional.concat(axis: 1, textOut, referenceOut)
+    inputs += [referenceTokens, referenceIndicatorIDs, referenceImageIndicatorIDs]
+  }
+  inputs.append(tEmbed)
 
   let tMlpIn = LoRADense(
     count: 4_608, configuration: LoRAConfiguration, index: 0, name: "t_embedding_mlp_in")
@@ -585,6 +766,13 @@ public func LoRAIdeogram4Fixed(
       mapping.merge(blockMapper(format)) { v, _ in v }
     }
     mapping["embed_image_indicator.weight"] = [indicatorEmbedding.weight.name]
+    if let referenceIndicatorEmbedding {
+      mapping["reference_latent_indicator.weight"] = [referenceIndicatorEmbedding.weight.name]
+    }
+    if let referenceProj {
+      mapping["ref_latent_proj.weight"] = [referenceProj.weight.name]
+      mapping["ref_latent_proj.bias"] = [referenceProj.bias.name]
+    }
     mapping["llm_cond_norm.weight"] = [llmNorm.weight.name]
     mapping["llm_cond_proj.weight"] = [llmProj.weight.name]
     mapping["llm_cond_proj.bias"] = [llmProj.bias.name]
@@ -598,10 +786,7 @@ public func LoRAIdeogram4Fixed(
     mapping["final_layer.adaln_modulation.bias"] = [finalAdaln.bias.name]
     return mapping
   }
-  return (
-    mapper,
-    Model([textFeatures, textIndicatorIDs, imageIndicatorIDs, tEmbed], outs, trainable: false)
-  )
+  return (mapper, Model(inputs, outs, trainable: false))
 }
 
 public func LoRAIdeogram4(

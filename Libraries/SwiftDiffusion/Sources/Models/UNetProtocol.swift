@@ -3698,7 +3698,10 @@ extension UNetFromNNC {
         useUnconditionalDiT || (isCfgEnabled && tokenLengthCond > tokenLengthUncond)
       let textOffset =
         useUnconditionalDiT ? 0 : (isCfgEnabled && useConditional ? tokenLengthUncond : 0)
-      let textLength = useConditional || !isCfgEnabled ? tokenLengthCond : tokenLengthUncond
+      // Without CFG the context is all one run's: its text, then Ideogram 4.6 dev's reference
+      // tokens (`UNetFixedEncoder`).
+      let textLength =
+        !isCfgEnabled ? textShape[1] : (useConditional ? tokenLengthCond : tokenLengthUncond)
       let textInput = text[
         0..<batchSize, textOffset..<(textOffset + textLength), 0..<textShape[2]
       ].copied()
@@ -4622,7 +4625,7 @@ extension UNetFromNNC {
       let shape = firstInput.shape
       guard isCfgEnabled else {
         let textInput = text[
-          0..<shape[0], 0..<tokenLengthCond, 0..<textShape[2]
+          0..<shape[0], 0..<textShape[1], 0..<textShape[2]
         ].copied()
         let et = unet(
           inputs: firstInput, [textInput, imageIndicator] + fixedSuffix
