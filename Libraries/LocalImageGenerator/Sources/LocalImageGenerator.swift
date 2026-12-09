@@ -136,6 +136,17 @@ public struct LocalImageGenerator: ImageGenerator {
 }
 
 extension LocalImageGenerator {
+  /// Whether a run steps on Ideogram 4.6 dev's own sampler, `V4_6_TURBO_12` (sampler_configs.py):
+  /// a 4.6 file (`Ideogram4HasReferenceConditioning`) with DDIM Trailing and no scheduler of the
+  /// user's own. That schedule already follows the output's pixel count, so resolution-dependent
+  /// shift is skipped exactly when this holds.
+  public static func usesIdeogram4_6Schedule(
+    version: ModelVersion, sampler: SamplerType, scheduler: Denoiser.Scheduler, filePath: String
+  ) -> Bool {
+    version == .ideogram4 && sampler == .dDIMTrailing && scheduler == .samplerDefault
+      && Ideogram4HasReferenceConditioning(graph: DynamicGraph(), filePath: filePath)
+  }
+
   public static func sampler<FloatType: TensorNumeric & BinaryFloatingPoint>(
     from type: SamplerType, isCfgEnabled: Bool, filePath: String, modifier: SamplerModifier,
     version: ModelVersion, audioShiftRatio: Float, qkNorm: Bool, dualAttentionLayers: [Int],
@@ -370,12 +381,12 @@ extension LocalImageGenerator {
           stretchesFinestGrid: !h3ImageGrids.isEmpty),
         weightsCache: weightsCache)
     }
-    // Ideogram 4.6 dev's own sampler, `V4_6_TURBO_12` (sampler_configs.py): Euler steps on a
-    // logit-normal schedule whose mean follows the output's pixel count. DDIM Trailing is Euler
-    // on flow models, so it runs as that; other samplers and schedulers keep their own schedules.
-    if version == .ideogram4 && type == .dDIMTrailing && scheduler == .samplerDefault,
-      let imagePixels, imagePixels > 0,
-      Ideogram4HasReferenceConditioning(graph: DynamicGraph(), filePath: filePath)
+    // Ideogram 4.6 dev's own sampler: Euler steps on a logit-normal schedule whose mean follows
+    // the output's pixel count. DDIM Trailing is Euler on flow models, so it runs as that; other
+    // samplers and schedulers keep their own schedules.
+    if let imagePixels, imagePixels > 0,
+      usesIdeogram4_6Schedule(
+        version: version, sampler: type, scheduler: scheduler, filePath: filePath)
     {
       return DDIMSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LogitNormalDiscretization>(
         filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
@@ -1685,14 +1696,13 @@ extension LocalImageGenerator {
       denoiserParameterization = .rf(rf)
     }
     let shift: Double
-    // Ideogram 4.6 dev's schedule already follows the resolution
-    // (`Denoiser.LogitNormalDiscretization`), so Shift applies on its own.
+    // Ideogram 4.6 dev's own schedule already follows the resolution, so Shift applies on its own.
     if ModelZoo.isResolutionDependentShiftAvailable(
       modelVersion, isConsistencyModel: ModelZoo.isConsistencyModelForModel(file)),
       configuration.resolutionDependentShift,
-      modelVersion != .ideogram4
-        || !Ideogram4HasReferenceConditioning(
-          graph: DynamicGraph(), filePath: ModelZoo.filePathForModelDownloaded(file))
+      !LocalImageGenerator.usesIdeogram4_6Schedule(
+        version: modelVersion, sampler: configuration.sampler, scheduler: scheduler,
+        filePath: ModelZoo.filePathForModelDownloaded(file))
     {
       let tiledWidth =
         configuration.tiledDiffusion
@@ -2158,7 +2168,8 @@ extension LocalImageGenerator {
     modifier: SamplerModifier, paddedTextEncodingLength: Int, text: String, negativeText: String,
     negativePromptForImagePrior: Bool, potentials: [String], T5TextEncoder: Bool, clipL: String?,
     openClipG: String?, t5: String?, images: Int, audios: Int = 0, videoFrames: Int = 0,
-    references: [MiniMaxH3ReferenceBlock.Kind]? = nil, clipSamples: [Int] = []
+    references: [MiniMaxH3ReferenceBlock.Kind]? = nil, clipSamples: [Int] = [],
+    ideogram4References: Int = 0
   ) -> (
     //  return:
     //  tokensTensors, positionTensors, embedMask, injectedEmbeddings, unconditionalAttentionWeights,
@@ -2408,7 +2419,7 @@ extension LocalImageGenerator {
     case .ideogram4:
       // Ideogram 4.6 dev opens no assistant turn when the prompt comes with reference images
       // (pipeline_ideogram4_6.py `_build_inputs`, `add_generation_prompt=not images`).
-      let assistant = modifier == .kontext && images > 0 ? "" : "<|im_start|>assistant\n"
+      let assistant = ideogram4References > 0 ? "" : "<|im_start|>assistant\n"
       let promptWithTemplate =
         "<|im_start|>user\n\(text)<|im_end|>\n\(assistant)"
       let negativePromptWithTemplate =
@@ -4070,6 +4081,19 @@ extension LocalImageGenerator {
     return (c, extraProjection)
   }
 
+  /// How many reference images an Ideogram 4.6 dev run sends: the canvas and every moodboard
+  /// image with a weight above zero, as `encodeImageCond` encodes them. 0 for any other model.
+  private func ideogram4References<FloatType: TensorNumeric & BinaryFloatingPoint>(
+    version: ModelVersion, modifier: SamplerModifier, file: String, canvas: Bool,
+    shuffles: [(Tensor<FloatType>, Float)]
+  ) -> Int {
+    guard version == .ideogram4, modifier == .kontext,
+      Ideogram4HasReferenceConditioning(
+        graph: DynamicGraph(), filePath: ModelZoo.filePathForModelDownloaded(file))
+    else { return 0 }
+    return (canvas ? 1 : 0) + shuffles.filter { $0.1 > 0 }.count
+  }
+
   private func encodeImageCond(
     startHeight: Int, startWidth: Int, graph: DynamicGraph,
     image: DynamicGraph.Tensor<FloatType>?, depth: DynamicGraph.Tensor<FloatType>?,
@@ -4965,42 +4989,59 @@ extension LocalImageGenerator {
       ? (Int(configuration.causalInference), max(0, Int(configuration.causalInferencePad))) : (0, 0)
     let cfgZeroStar = CfgZeroStarConfiguration(
       isEnabled: configuration.cfgZeroStar, zeroInitSteps: Int(configuration.cfgZeroInitSteps))
-    let sampler = LocalImageGenerator.sampler(
-      from: configuration.sampler, isCfgEnabled: isCfgEnabled,
-      filePath: ModelZoo.filePathForModelDownloaded(file), modifier: modifier,
-      version: modelVersion,
-      audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift), qkNorm: qkNorm,
-      dualAttentionLayers: dualAttentionLayers,
-      distilledGuidanceLayers: distilledGuidanceLayers,
-      activationQkScaling: activationQkScaling,
-      activationProjScaling: activationProjScaling,
-      activationFfnProjUpScaling: activationFfnProjUpScaling,
-      activationFfnScaling: activationFfnScaling,
-      usesFlashAttention: usesFlashAttention, usesSolAttention: configuration.usesSolAttention,
-      solAttentionStart: Int(configuration.solAttentionStart),
-      solAttentionTau: configuration.solAttentionTau,
-      objective: modelObjective,
-      upcastAttention: modelUpcastAttention,
-      externalOnDemand: externalOnDemand, injectControls: canInjectControls,
-      injectT2IAdapters: canInjectT2IAdapters, injectAttentionKV: canInjectAttentionKVs,
-      injectIPAdapterLengths: injectIPAdapterLengths,
-      lora: lora, isGuidanceEmbedEnabled: isGuidanceEmbedEnabled,
-      isQuantizedModel: isQuantizedModel,
-      canRunLoRASeparately: canRunLoRASeparately,
-      stochasticSamplingGamma: configuration.stochasticSamplingGamma,
-      conditioning: conditioning, parameterization: denoiserParameterization,
-      tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
-      cfgZeroStar: cfgZeroStar, isBF16: isBF16, weightsCache: weightsCache,
-      scheduler: scheduler, selfRefine: selfRefine,
-      imagePixels: Int(configuration.startWidth) * 64 * Int(configuration.startHeight) * 64,
-      of: FloatType.self
-    ).ordering(referenceOrder)
-    let initTimestep = sampler.timestep(for: hiresFixStrength, sampling: sampling)
-    let hiresFixEnabled =
-      configuration.hiresFix && initTimestep.startStep > 0 && configuration.hiresFixStartWidth > 0
+    let hiresFixSized =
+      configuration.hiresFix && configuration.hiresFixStartWidth > 0
       && configuration.hiresFixStartHeight > 0
       && configuration.hiresFixStartWidth < configuration.startWidth
       && configuration.hiresFixStartHeight < configuration.startHeight
+    // The first pass samples at the Hires Fix start size when there is a second pass, which
+    // matters to schedules that follow the output's pixel count (Ideogram 4.6 dev's).
+    func firstPassSampler(width: UInt16, height: UInt16) -> any Sampler<
+      FloatType, UNetWrapper<FloatType>
+    > {
+      LocalImageGenerator.sampler(
+        from: configuration.sampler, isCfgEnabled: isCfgEnabled,
+        filePath: ModelZoo.filePathForModelDownloaded(file), modifier: modifier,
+        version: modelVersion,
+        audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift),
+        qkNorm: qkNorm,
+        dualAttentionLayers: dualAttentionLayers,
+        distilledGuidanceLayers: distilledGuidanceLayers,
+        activationQkScaling: activationQkScaling,
+        activationProjScaling: activationProjScaling,
+        activationFfnProjUpScaling: activationFfnProjUpScaling,
+        activationFfnScaling: activationFfnScaling,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: configuration.usesSolAttention,
+        solAttentionStart: Int(configuration.solAttentionStart),
+        solAttentionTau: configuration.solAttentionTau,
+        objective: modelObjective,
+        upcastAttention: modelUpcastAttention,
+        externalOnDemand: externalOnDemand, injectControls: canInjectControls,
+        injectT2IAdapters: canInjectT2IAdapters, injectAttentionKV: canInjectAttentionKVs,
+        injectIPAdapterLengths: injectIPAdapterLengths,
+        lora: lora, isGuidanceEmbedEnabled: isGuidanceEmbedEnabled,
+        isQuantizedModel: isQuantizedModel,
+        canRunLoRASeparately: canRunLoRASeparately,
+        stochasticSamplingGamma: configuration.stochasticSamplingGamma,
+        conditioning: conditioning, parameterization: denoiserParameterization,
+        tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
+        cfgZeroStar: cfgZeroStar, isBF16: isBF16, weightsCache: weightsCache,
+        scheduler: scheduler, selfRefine: selfRefine,
+        imagePixels: Int(width) * 64 * Int(height) * 64,
+        of: FloatType.self
+      ).ordering(referenceOrder)
+    }
+    let hiresFixSampler =
+      hiresFixSized
+      ? firstPassSampler(
+        width: configuration.hiresFixStartWidth, height: configuration.hiresFixStartHeight)
+      : firstPassSampler(width: configuration.startWidth, height: configuration.startHeight)
+    let initTimestep = hiresFixSampler.timestep(for: hiresFixStrength, sampling: sampling)
+    let hiresFixEnabled = hiresFixSized && initTimestep.startStep > 0
+    let sampler =
+      hiresFixSized && !hiresFixEnabled
+      ? firstPassSampler(width: configuration.startWidth, height: configuration.startHeight)
+      : hiresFixSampler
     let firstPassStartWidth: Int
     let firstPassStartHeight: Int
     let firstPassChannels: Int
@@ -5212,7 +5253,10 @@ extension LocalImageGenerator {
       t5: configuration.separateT5 ? (configuration.t5Text ?? "") : nil,
       images: (image == nil || referenceClipSamples > 0 ? 0 : 1) + shuffles.count,
       audios: audio == nil ? 0 : 1, videoFrames: referenceClipSamples,
-      references: referenceOrder, clipSamples: clipSamples
+      references: referenceOrder, clipSamples: clipSamples,
+      ideogram4References: ideogram4References(
+        version: modelVersion, modifier: modifier, file: file, canvas: image != nil,
+        shuffles: shuffles)
     )
     return graph.withNoGrad {
       let injectedTextEmbeddings = generateInjectedTextEmbeddings(
@@ -6774,7 +6818,9 @@ extension LocalImageGenerator {
       clipL: configuration.separateClipL ? (configuration.clipLText ?? "") : nil,
       openClipG: configuration.separateOpenClipG ? (configuration.openClipGText ?? "") : nil,
       t5: configuration.separateT5 ? (configuration.t5Text ?? "") : nil,
-      images: 1 + shuffles.count
+      images: 1 + shuffles.count,
+      ideogram4References: ideogram4References(
+        version: modelVersion, modifier: modifier, file: file, canvas: true, shuffles: shuffles)
     )
     var signposts = Set<ImageGeneratorSignpost>([
       .textEncoded, .imageEncoded, .sampling(sampling.steps - initTimestep.roundedDownStartStep),
@@ -8294,7 +8340,9 @@ extension LocalImageGenerator {
       clipL: configuration.separateClipL ? (configuration.clipLText ?? "") : nil,
       openClipG: configuration.separateOpenClipG ? (configuration.openClipGText ?? "") : nil,
       t5: configuration.separateT5 ? (configuration.t5Text ?? "") : nil,
-      images: 1 + shuffles.count
+      images: 1 + shuffles.count,
+      ideogram4References: ideogram4References(
+        version: modelVersion, modifier: modifier, file: file, canvas: true, shuffles: shuffles)
     )
     signposts.formUnion([
       .textEncoded, .imageEncoded, .sampling(sampling.steps - initTimestep.roundedDownStartStep),
@@ -9269,7 +9317,9 @@ extension LocalImageGenerator {
       clipL: configuration.separateClipL ? (configuration.clipLText ?? "") : nil,
       openClipG: configuration.separateOpenClipG ? (configuration.openClipGText ?? "") : nil,
       t5: configuration.separateT5 ? (configuration.t5Text ?? "") : nil,
-      images: 1 + shuffles.count
+      images: 1 + shuffles.count,
+      ideogram4References: ideogram4References(
+        version: modelVersion, modifier: modifier, file: file, canvas: true, shuffles: shuffles)
     )
     signposts.formUnion([
       .textEncoded, .imageEncoded, .sampling(sampling.steps), .imageDecoded,

@@ -625,9 +625,9 @@ public final class ModelImporter {
     let h3Layout =
       modelVersion == .minimaxH3 || modelVersion == .minimaxH3Image
       ? MiniMaxH3LayoutFromStateDict(stateDict) : .standard
+    // `inspect()` gives Ideogram 4.6 dev, the Ideogram 4 file with `ref_latent_proj`, `kontext`.
     let ideogram4HasReferenceConditioning =
-      modelVersion == .ideogram4
-      && stateDict.keys.contains { $0.hasSuffix("ref_latent_proj.weight") }
+      modelVersion == .ideogram4 && inspectionResult.modifier == .kontext
     expectedTotalAccess = inspectionResult.numberOfTensors
     versionCheck(modelVersion)
     progress?(0.05)

@@ -78,3 +78,23 @@ final class Ideogram4SamplerTests: XCTestCase {
     XCTAssertFalse(runsLogitNormal(sampler(filePath: ideogram46, imagePixels: nil)))
   }
 }
+
+extension Ideogram4SamplerTests {
+  func testScheduleRuleMatchesTheSamplerItPicks() {
+    let ideogram46 = modelFile("ideogram_4.6_f16.ckpt", hasReferenceConditioning: true)
+    let ideogram4 = modelFile("ideogram_4_f16.ckpt", hasReferenceConditioning: false)
+    let cases: [(String, SamplerType, Denoiser.Scheduler)] = [
+      (ideogram46, .dDIMTrailing, .samplerDefault), (ideogram4, .dDIMTrailing, .samplerDefault),
+      (ideogram46, .eulerA, .samplerDefault), (ideogram46, .dDIMTrailing, .karras),
+    ]
+    for (file, type, scheduler) in cases {
+      XCTAssertEqual(
+        LocalImageGenerator.usesIdeogram4_6Schedule(
+          version: .ideogram4, sampler: type, scheduler: scheduler, filePath: file),
+        runsLogitNormal(sampler(filePath: file, type: type, scheduler: scheduler)))
+    }
+    XCTAssertFalse(
+      LocalImageGenerator.usesIdeogram4_6Schedule(
+        version: .flux1, sampler: .dDIMTrailing, scheduler: .samplerDefault, filePath: ideogram46))
+  }
+}
