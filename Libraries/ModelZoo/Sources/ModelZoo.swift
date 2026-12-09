@@ -3023,6 +3023,18 @@ public struct ModelZoo: DownloadZoo {
     }
   }
 
+  /// Ideogram 4's latent statistics as `FirstStage` applies them: one per (channel, row, column)
+  /// of a 2 x 2 latent patch, channel slowest, as FLUX.2's are listed. latent_norm.py lists them
+  /// per (row, column, channel), channel fastest (pipeline_ideogram4_6.py `_encode_reference_image`
+  /// reads them as `view(2, 2, 32).permute(2, 0, 1)`).
+  public static func ideogram4PatchStatistics(_ values: [Float]) -> [Float] {
+    let channels = values.count / 4
+    return (0..<values.count).map { index in
+      let (channel, row, column) = (index / 4, index / 2 % 2, index % 2)
+      return values[(row * 2 + column) * channels + channel]
+    }
+  }
+
   public static func latentsScalingForModel(_ name: String) -> (
     mean: [Float]?, std: [Float]?, scalingFactor: Float, shiftFactor: Float?, audioMean: [Float]?,
     audioStd: [Float]?
@@ -3138,7 +3150,7 @@ public struct ModelZoo: DownloadZoo {
       )
     case .ideogram4:
       return (
-        [
+        ideogram4PatchStatistics([
           0.01984364, 0.10149707, 0.29689495, 0.27188619, -0.21445648, -0.15979549,
           0.05021099, -0.15083604, -0.15360136, -0.20131799, 0.01922352, 0.0622626,
           0.10140969, -0.06739428, 0.3758261, -0.233712, 0.35164491, -0.02590912,
@@ -3161,8 +3173,8 @@ public struct ModelZoo: DownloadZoo {
           -0.03381438, -0.11245691, -0.14128767, -0.02853208, -0.21752016, 0.24872463,
           -0.11399775, 0.1222687, 0.05620835, 0.309178, -0.18065738, -0.19401479,
           -0.34495114, -0.01760592,
-        ],
-        [
+        ]),
+        ideogram4PatchStatistics([
           1.63933691, 1.70204478, 1.73642566, 1.90004803, 1.6675316, 1.69059584,
           1.56853198, 1.62314944, 1.89106626, 1.58086668, 1.60822129, 1.60962993,
           1.63322129, 1.56074359, 1.73419528, 1.7919265, 1.64040632, 1.66802808,
@@ -3185,7 +3197,7 @@ public struct ModelZoo: DownloadZoo {
           1.60135887, 1.75254572, 1.64798332, 1.62989921, 1.61381592, 1.60792883,
           1.63939668, 1.53075757, 1.65371318, 1.66801185, 1.80029087, 1.67591476,
           1.65655173, 1.68533454,
-        ], 1, nil, nil, nil
+        ]), 1, nil, nil, nil
       )
     case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage:
       return (

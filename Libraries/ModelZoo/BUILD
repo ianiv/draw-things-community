@@ -25,6 +25,17 @@ swift_test(
 )
 
 swift_test(
+    name = "Ideogram4LatentStatisticsTests",
+    srcs = [
+        "Tests/Ideogram4LatentStatisticsTests.swift",
+    ],
+    deps = [
+        ":ModelZoo",
+        "//Libraries/SwiftDiffusion",
+    ],
+)
+
+swift_test(
     name = "ComputeUnitsTests",
     srcs = [
         "Tests/ComputeUnitsTests.swift",
