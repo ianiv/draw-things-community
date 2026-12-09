@@ -524,9 +524,14 @@ public final class ModelImporter {
       isDiffusersFormat = false
     } else if isIdeogram4 {
       modelVersion = .ideogram4
-      modifier = .none
+      // Ideogram 4.6 dev adds reference conditioning (`ref_latent_proj`); its images take the
+      // `kontext` path, as other models' edit references do.
+      let hasReferenceConditioning = stateDict.keys.contains {
+        $0.hasSuffix("ref_latent_proj.weight")
+      }
+      modifier = hasReferenceConditioning ? .kontext : .none
       inputDim = 32
-      expectedTotalAccess = 526
+      expectedTotalAccess = 526 + (hasReferenceConditioning ? 3 : 0)
       isDiffusersFormat = stateDict.keys.contains {
         $0.contains("layers.33.attention.to_q.weight")
       }
@@ -620,6 +625,9 @@ public final class ModelImporter {
     let h3Layout =
       modelVersion == .minimaxH3 || modelVersion == .minimaxH3Image
       ? MiniMaxH3LayoutFromStateDict(stateDict) : .standard
+    let ideogram4HasReferenceConditioning =
+      modelVersion == .ideogram4
+      && stateDict.keys.contains { $0.hasSuffix("ref_latent_proj.weight") }
     expectedTotalAccess = inspectionResult.numberOfTensors
     versionCheck(modelVersion)
     progress?(0.05)
@@ -1622,7 +1630,10 @@ public final class ModelImporter {
       case .ideogram4:
         (unetMapper, unet) = Ideogram4(
           batchSize: 1, height: 64, width: 64, textLength: 32, usesFlashAttention: .scale1)
-        (unetFixedMapper, unetFixed) = Ideogram4Fixed(timesteps: 1)
+        // Ideogram 4.6 dev: build with a reference image so its projection is imported too.
+        (unetFixedMapper, unetFixed) = Ideogram4Fixed(
+          timesteps: 1, hasReferenceConditioning: ideogram4HasReferenceConditioning,
+          hasReferences: ideogram4HasReferenceConditioning)
       case .krea2:
         (unetMapper, unet) = Krea2(
           batchSize: 1, height: 64, width: 64, textLength: 32, usesFlashAttention: .scale1)
@@ -1842,18 +1853,34 @@ public final class ModelImporter {
         ]
         tEmb = nil
       case .ideogram4:
-        crossattn = [
-          graph.variable(.CPU, .HWC(1, 32, 13 * 4_096), of: FloatType.self),
-          graph.variable(
-            Tensor<Int32>(
-              from: Ideogram4IndicatorIDs(textLength: 32, imageLength: 0))),
-          graph.variable(
-            Tensor<Int32>(
-              from: Ideogram4IndicatorIDs(textLength: 0, imageLength: 32 * 32))),
-          graph.variable(
-            Tensor<FloatType>(
-              from: Ideogram4TimeEmbedding(timestep: 0, of: FloatType.self))),
-        ]
+        let referenceInputs: [DynamicGraph.AnyTensor] =
+          ideogram4HasReferenceConditioning
+          ? [
+            graph.variable(
+              Tensor<Int32>(
+                from: Ideogram4IndicatorIDs(textLength: 32 * 32, imageLength: 0))),
+            graph.variable(.CPU, .HWC(1, 8 * 8, 512), of: FloatType.self),
+            graph.variable(
+              Tensor<Int32>(
+                from: Ideogram4IndicatorIDs(textLength: 0, imageLength: 8 * 8))),
+            graph.variable(
+              Tensor<Int32>(
+                from: Ideogram4IndicatorIDs(textLength: 8 * 8, imageLength: 0))),
+          ] : []
+        crossattn =
+          [
+            graph.variable(.CPU, .HWC(1, 32, 13 * 4_096), of: FloatType.self),
+            graph.variable(
+              Tensor<Int32>(
+                from: Ideogram4IndicatorIDs(textLength: 32, imageLength: 0))),
+            graph.variable(
+              Tensor<Int32>(
+                from: Ideogram4IndicatorIDs(textLength: 0, imageLength: 32 * 32))),
+          ] + referenceInputs + [
+            graph.variable(
+              Tensor<FloatType>(
+                from: Ideogram4TimeEmbedding(timestep: 0, of: FloatType.self)))
+          ]
         tEmb = nil
       case .krea2:
         crossattn = [
@@ -2614,7 +2641,8 @@ public final class ModelImporter {
             throw Error.tensorWritesFailed
           }
         case .ideogram4:
-          if $0.keys.count != 730 {
+          // Ideogram 4.6 dev adds `ref_latent_proj` (weight, bias) and `reference_latent_indicator`.
+          if $0.keys.count != 730 && $0.keys.count != 733 {
             throw Error.tensorWritesFailed
           }
         case .krea2:
