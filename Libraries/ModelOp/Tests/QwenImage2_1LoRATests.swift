@@ -399,9 +399,10 @@ final class QwenImage2_1LoRATests: XCTestCase {
       XCTAssertEqual(version, .qwenImage2_1)
       XCTAssertEqual(
         Set(storedTensors(directory.appendingPathComponent("attention.ckpt").path).keys),
-        Set(layers.flatMap { layer in
-          layer.factorNames.map { "__dit__[lokr~\(layer.group)]__\($0)__" }
-        }))
+        Set(
+          layers.flatMap { layer in
+            layer.factorNames.map { "__dit__[lokr~\(layer.group)]__\($0)__" }
+          }))
     }
   }
 
@@ -414,20 +415,28 @@ final class QwenImage2_1LoRATests: XCTestCase {
         (
           "dora",
           mapped.tensors() + [
-            ("diffusion_model.transformer_blocks.2.img_mlp.gate_up.dora_scale", [24_576, 1],
-             Array(repeating: 1, count: 24_576))
+            (
+              "diffusion_model.transformer_blocks.2.img_mlp.gate_up.dora_scale", [24_576, 1],
+              Array(repeating: 1, count: 24_576)
+            )
           ],
           "diffusion_model.transformer_blocks.2.img_mlp.gate_up", .doRA
         ),
         (
           "tucker",
           mapped.tensors() + [
-            ("diffusion_model.transformer_blocks.3.attn.to_q.lokr_w1", [4, 4],
-             Array(repeating: 1, count: 16)),
-            ("diffusion_model.transformer_blocks.3.attn.to_q.lokr_w2", [64, 64],
-             Array(repeating: 1, count: 4_096)),
-            ("diffusion_model.transformer_blocks.3.attn.to_q.lokr_t2", [16, 16, 1, 1],
-             Array(repeating: 1, count: 256)),
+            (
+              "diffusion_model.transformer_blocks.3.attn.to_q.lokr_w1", [4, 4],
+              Array(repeating: 1, count: 16)
+            ),
+            (
+              "diffusion_model.transformer_blocks.3.attn.to_q.lokr_w2", [64, 64],
+              Array(repeating: 1, count: 4_096)
+            ),
+            (
+              "diffusion_model.transformer_blocks.3.attn.to_q.lokr_t2", [16, 16, 1, 1],
+              Array(repeating: 1, count: 256)
+            ),
           ],
           "diffusion_model.transformer_blocks.3.attn.to_q", .tucker
         ),
@@ -449,8 +458,9 @@ final class QwenImage2_1LoRATests: XCTestCase {
             downloadedFile: source.path, name: name, filename: "\(name).ckpt", scaleFactor: 1,
             forceVersion: .qwenImage2_1, progress: { _ in }), name
         ) { error in
-          guard case .unsupportedLoKr(let actualModule, let actualReason)? =
-            error as? LoRAImporter.Error
+          guard
+            case .unsupportedLoKr(let actualModule, let actualReason)? =
+              error as? LoRAImporter.Error
           else {
             XCTFail("\(name): \(error)")
             return

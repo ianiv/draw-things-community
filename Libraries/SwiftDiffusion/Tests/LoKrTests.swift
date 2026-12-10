@@ -671,7 +671,9 @@ final class LoKrTests: XCTestCase {
           ]
         } else {
           shapes =
-            [([batchSize, height, width, 64], false), ([batchSize, height * width, 1, 128], true)]
+            [
+              ([batchSize, height, width, 64], false), ([batchSize, height * width, 1, 128], true),
+            ]
             + Array(repeating: ([1, channels], false), count: 5)
             + Array(
               repeating: ([batchSize, prefixLength, channels / 128, 128], false),
