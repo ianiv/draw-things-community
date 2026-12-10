@@ -86,6 +86,103 @@ final class QwenImage2_1LoRATests: XCTestCase {
     }
   }
 
+  func testImportPackedGateUpProjection() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let previousUrls = ModelZoo.externalUrls
+    let previousPreference = ModelZoo.isExternalUrlsPreferred
+    ModelZoo.isExternalUrlsPreferred = true
+    ModelZoo.externalUrls = [directory]
+    defer {
+      ModelZoo.externalUrls = previousUrls
+      ModelZoo.isExternalUrlsPreferred = previousPreference
+      try? FileManager.default.removeItem(at: directory)
+    }
+    var header = [String: Any]()
+    var data = Data()
+    func append(_ key: String, shape: [Int], values: [Float]) {
+      let start = data.count
+      values.withUnsafeBytes { data.append(contentsOf: $0) }
+      header[key] = ["dtype": "F32", "shape": shape, "data_offsets": [start, data.count]]
+    }
+    // Block 31's attention identifies the file as Qwen Image 2.1.
+    append(
+      "diffusion_model.transformer_blocks.31.attn.to_q.lora_A.weight", shape: [2, 4096],
+      values: Array(repeating: 1.0 / 8, count: 2 * 4096))
+    append(
+      "diffusion_model.transformer_blocks.31.attn.to_q.lora_B.weight", shape: [4096, 2],
+      values: Array(repeating: 1.0 / 16, count: 4096 * 2))
+    // Gate rows hold 1/16 and up rows 3/16 (block 3) or 5/16 (block 4), so each half's
+    // products tell which projection the rows landed in.
+    let hidden = 12_288
+    let fused: [(block: Int, down: String, up: String, alpha: String, upValue: Float)] = [
+      (
+        3, "diffusion_model.transformer_blocks.3.img_mlp.gate_up.lora_A.weight",
+        "diffusion_model.transformer_blocks.3.img_mlp.gate_up.lora_B.weight",
+        "diffusion_model.transformer_blocks.3.img_mlp.gate_up.alpha", 3.0 / 16
+      ),
+      (
+        4, "lora_unet_transformer_blocks_4_img_mlp_gate_up.lora_down.weight",
+        "lora_unet_transformer_blocks_4_img_mlp_gate_up.lora_up.weight",
+        "lora_unet_transformer_blocks_4_img_mlp_gate_up.alpha", 5.0 / 16
+      ),
+    ]
+    for entry in fused {
+      append(entry.down, shape: [2, 4096], values: Array(repeating: 1.0 / 8, count: 2 * 4096))
+      append(
+        entry.up, shape: [hidden * 2, 2],
+        values: (0..<(hidden * 2 * 2)).map { $0 / 2 < hidden ? 1.0 / 16 : entry.upValue })
+      append(entry.alpha, shape: [], values: [1])
+    }
+    var json = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys])
+    while json.count % 8 != 0 { json.append(0x20) }
+    var length = UInt64(json.count).littleEndian
+    var file = withUnsafeBytes(of: &length) { Data($0) }
+    file.append(json)
+    file.append(data)
+    let source = directory.appendingPathComponent("adapter.safetensors")
+    try file.write(to: source)
+    let (version, _, _, _) = try LoRAImporter.import(
+      downloadedFile: source.path, name: "Qwen 2.1 gate_up test", filename: "adapter.ckpt",
+      scaleFactor: 1, forceVersion: nil, progress: { _ in })
+    XCTAssertEqual(version, .qwenImage2_1)
+    let (_, main, reverse, _) = LoRAImporter.modelWeightsMapping(
+      by: version, qkNorm: false, dualAttentionLayers: [], format: [.diffusers])
+    let graph = DynamicGraph()
+    graph.openStore(directory.appendingPathComponent("adapter.ckpt").path, flags: .readOnly) {
+      store in
+      XCTAssertEqual(store.keys.filter { $0.hasSuffix("__up__") }.count, 1 + 2 * fused.count)
+      for entry in fused {
+        let prefix = "transformer_blocks.\(entry.block).img_mlp"
+        let gate = try! XCTUnwrap(main["\(prefix).gate_layer.weight"]?.first)
+        let up = try! XCTUnwrap(main["\(prefix).proj.weight"]?.first)
+        XCTAssertTrue(gate.contains("ffn_gate_proj"), gate)
+        XCTAssertTrue(up.contains("ffn_up_proj"), up)
+        XCTAssertEqual(main["\(prefix).gate_up.weight"].map { Array($0) }, [gate, up])
+        XCTAssertEqual(reverse[gate], ["\(prefix).gate_layer.weight"])
+        for (name, value) in [(gate, Float(1) / 16), (up, entry.upValue)] {
+          guard let downTensor = store.read("__dit__[\(name)]__down__"),
+            let upTensor = store.read("__dit__[\(name)]__up__")
+          else {
+            XCTFail("Missing \(name) for block \(entry.block)")
+            continue
+          }
+          let down = Tensor<Float>(from: downTensor)
+          let upWeight = Tensor<Float>(from: upTensor)
+          XCTAssertEqual(Array(down.shape), [2, 4096])
+          XCTAssertEqual(Array(upWeight.shape), [hidden, 2])
+          // Alpha 1 over rank 2 halves the product.
+          let expected = 2 * value / 8 / 2
+          for row in [0, hidden / 2, hidden - 1] {
+            XCTAssertEqual(
+              upWeight[row, 0] * down[0, 0] + upWeight[row, 1] * down[1, 0], expected,
+              accuracy: 1e-6, "\(name) row \(row)")
+          }
+        }
+      }
+    }
+  }
+
   func testPublishedAdapterMergedAndSeparateInference() throws {
     let environment = ProcessInfo.processInfo.environment
     guard let checkpoint = environment["QWEN_IMAGE_2_1_CHECKPOINT"],

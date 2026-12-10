@@ -1182,6 +1182,18 @@ public enum LoRAImporter {
           UNetMapping.merge(diffusersUNetMapping) { v, _ in v }
         }
       }
+      if version == .qwenImage2_1 {
+        // ComfyUI files pack the gate and up projections as one tensor, gate first. Kept out of
+        // `reverseUNetMapping`, whose uniquing would otherwise name either key for the gate.
+        let suffix = "gate_layer.weight"
+        for key in Array(UNetMapping.keys) where key.hasSuffix(".img_mlp.\(suffix)") {
+          let prefix = String(key.dropLast(suffix.count))
+          guard let gate = UNetMapping[key], let up = UNetMapping["\(prefix)proj.weight"] else {
+            continue
+          }
+          UNetMapping["\(prefix)gate_up.weight"] = ModelWeightElement(Array(gate) + Array(up))
+        }
+      }
       return (UNetMappingFixed, UNetMapping, reverseUNetMapping, otherMappings)
     }
   }
