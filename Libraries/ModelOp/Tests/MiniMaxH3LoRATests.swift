@@ -138,6 +138,9 @@ final class MiniMaxH3LoRATests: XCTestCase {
         ),
         ("diffusion_model.blocks.2.attn.unknown_proj.lokr_w1", [8, 8], values(64, 1)),
         ("diffusion_model.blocks.2.attn.unknown_proj.lokr_w2", [672, 896], values(602_112, 0.1)),
+        ("diffusion_model.patch_conv.lokr_w1", [4, 4], values(16, 1)),
+        ("diffusion_model.patch_conv.lokr_w2", [16, 16], values(256, 0.1)),
+        ("diffusion_model.patch_conv.lokr_t2", [16, 16, 3, 3], values(2_304, 0.1)),
       ])
     let graph = DynamicGraph()
     for forceVersion in [nil, ModelVersion.minimaxH3Image] {
@@ -186,8 +189,9 @@ final class MiniMaxH3LoRATests: XCTestCase {
       XCTAssertEqual(factors["q~1"]?.first?.outerRank, 1)
       XCTAssertEqual(factors["refiner_o~0"]?.first?.inputCount, 7_168)
     }
-    // A Tucker core (convolution layers) or DoRA can't run beside the base layer, so such a file
-    // is refused rather than imported in part.
+    // DoRA, or a Tucker core on a layer the model adapts (a Tucker core on a convolution the model
+    // doesn't have is skipped, above), can't run beside the base layer, so such a file is refused
+    // rather than imported in part.
     for (name, extra, reason) in [
       (
         "tucker", ("diffusion_model.blocks.0.mlp.fc1.lokr_t2", [8, 8, 1, 1], values(64, 1)),

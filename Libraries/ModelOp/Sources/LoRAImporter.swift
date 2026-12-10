@@ -17,7 +17,7 @@ public enum LoRAImporter {
     /// DoRA (`dora_scale`) normalizes and rescales the merged weight, which a branch beside the
     /// base layer can't do.
     case doRA
-    /// A Tucker core (`lokr_t2`) factors a convolution kernel.
+    /// A Tucker core (`lokr_t2`), which factors a convolution kernel, on a layer the model adapts.
     case tucker
     /// None of the file's LoKr layers is one the model has.
     case noMatchingLayers
@@ -2966,8 +2966,9 @@ public enum LoRAImporter {
         // layers (`LoKr.branch`), never merged. A source layer that feeds several engine weights
         // (the fused `qkv_proj` and `fc1`) is stored once, naming those weights (`LoKr.key`).
         // Follows ComfyUI's `comfy/weight_adapter/lokr.py` for the factors and their scale, and
-        // like ComfyUI skips the layers it can't use, refusing only factorings it can't run
-        // (DoRA, Tucker) and files none of whose layers it can.
+        // like ComfyUI skips the layers it can't use, refusing only factorings it can't run (DoRA
+        // anywhere, Tucker on a layer it would otherwise import) and files none of whose layers
+        // it can.
         func importLoKr(supportedTargets: (String) -> Bool) throws {
           let factorNames: Set<String> = ["w1", "w1_a", "w1_b", "w2", "w2_a", "w2_b", "t2"]
           var modules = [String: [String: TensorDescriptor]]()
@@ -2981,9 +2982,6 @@ public enum LoRAImporter {
           for (module, factors) in sortedModules {
             if stateDict[module + ".dora_scale"] != nil {
               throw Error.unsupportedLoKr(module: module, reason: .doRA)
-            }
-            if factors["t2"] != nil {
-              throw Error.unsupportedLoKr(module: module, reason: .tucker)
             }
           }
           var didImport = false
@@ -3022,6 +3020,11 @@ public enum LoRAImporter {
             guard !targets.isEmpty, layers.count == 1, let layer = layers.first,
               targets.allSatisfy(supportedTargets)
             else { continue }
+            // LyCORIS writes `t2` only for convolution layers, which are skipped above when the
+            // model has none; one on a layer the branch adapts would be lost.
+            if factors["t2"] != nil {
+              throw Error.unsupportedLoKr(module: module, reason: .tucker)
+            }
             func read(_ factor: String) throws -> Tensor<Float>? {
               guard let descriptor = factors[factor], descriptor.shape.count == 2 else {
                 return nil
@@ -3135,8 +3138,8 @@ extension LoRAImporter.Error: LocalizedError {
       return "This LoKr uses DoRA (weight-decomposed) layers, which can't be imported "
         + "(\(module))."
     case .unsupportedLoKr(let module, .tucker):
-      return "This LoKr uses Tucker-decomposed (convolution) layers, which can't be imported "
-        + "(\(module))."
+      return "This LoKr has a Tucker-decomposed (convolution) layer where the model has none, "
+        + "so it can't be imported (\(module))."
     case .unsupportedLoKr(let module, .noMatchingLayers):
       return "None of this LoKr's layers match a layer of the model, so there is nothing to "
         + "import (\(module))."

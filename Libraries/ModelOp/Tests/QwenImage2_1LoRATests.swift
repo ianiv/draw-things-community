@@ -231,6 +231,8 @@ final class QwenImage2_1LoRATests: XCTestCase {
     var outerRank: Int? = nil
     var innerRank: Int? = nil
     var alpha: Float? = nil
+    /// The shape of a Tucker core (`lokr_t2`), which LyCORIS writes for convolution layers.
+    var tucker: [Int]? = nil
 
     var factorNames: [String] {
       (outerRank == nil ? ["w1"] : ["w1_a", "w1_b"])
@@ -258,6 +260,10 @@ final class QwenImage2_1LoRATests: XCTestCase {
         )
       }
       if let alpha { result.append(("\(module).alpha", [], [alpha])) }
+      if let tucker {
+        result.append(
+          ("\(module).lokr_t2", tucker, Array(repeating: 1, count: tucker.reduce(1, *))))
+      }
       return result
     }
   }
@@ -275,7 +281,8 @@ final class QwenImage2_1LoRATests: XCTestCase {
   func testLoKrImportNamesEveryLayer() throws {
     // Every key format the importer reads (kohya, LyCORIS, PEFT, ComfyUI with and without
     // `model.`, diffusers' `transformer.` and plain), the fused gate_up, the top-level layers,
-    // and layers it has no weight for (a norm, an unknown name), which are skipped.
+    // and layers it has no weight for (a norm, an unknown name, a convolution with a Tucker
+    // core), which are skipped.
     let layers: [LoKrLayer] = [
       LoKrLayer(
         module: "lora_unet_transformer_blocks_0_attn_to_q", group: "x_q~0", outer: (4, 4),
@@ -332,6 +339,9 @@ final class QwenImage2_1LoRATests: XCTestCase {
       LoKrLayer(
         module: "diffusion_model.unknown_layer", group: "", outer: (4, 4), inner: (1_024, 1_024),
         innerRank: 2),
+      LoKrLayer(
+        module: "diffusion_model.patch_conv", group: "", outer: (4, 4), inner: (16, 16),
+        tucker: [16, 16, 3, 3]),
     ]
     try withImportDirectory { directory in
       let source = directory.appendingPathComponent("lokr.safetensors")
