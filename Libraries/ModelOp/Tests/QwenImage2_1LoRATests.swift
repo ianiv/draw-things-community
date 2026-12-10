@@ -154,8 +154,12 @@ final class QwenImage2_1LoRATests: XCTestCase {
       XCTAssertEqual(store.keys.filter { $0.hasSuffix("__up__") }.count, 1 + 2 * fused.count)
       for entry in fused {
         let prefix = "transformer_blocks.\(entry.block).img_mlp"
-        let gate = try! XCTUnwrap(main["\(prefix).gate_layer.weight"]?.first)
-        let up = try! XCTUnwrap(main["\(prefix).proj.weight"]?.first)
+        guard let gate = main["\(prefix).gate_layer.weight"]?.first,
+          let up = main["\(prefix).proj.weight"]?.first
+        else {
+          XCTFail("No gate or up projection mapped for block \(entry.block)")
+          continue
+        }
         XCTAssertTrue(gate.contains("ffn_gate_proj"), gate)
         XCTAssertTrue(up.contains("ffn_up_proj"), up)
         XCTAssertEqual(main["\(prefix).gate_up.weight"].map { Array($0) }, [gate, up])
