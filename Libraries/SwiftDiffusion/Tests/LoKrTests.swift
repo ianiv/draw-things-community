@@ -575,6 +575,311 @@ final class LoKrTests: XCTestCase {
     }
   }
 
+  /// Qwen Image 2.1 runs one set of block weights over the text and reference prefix (the fixed
+  /// graph, whose last block makes only K and V) and over the image tokens, so a LoKr has to run
+  /// in both graphs: the branch beside the base layers must move every output as the dense delta
+  /// merged into the weights does, and as `loKrDelta` forms it. Its q and k keep the source's row
+  /// order, as no rotary interleave is applied to them.
+  func testQwenImage2_1BranchMatchesMergedDelta() throws {
+    guard DeviceKind.GPUs.count > 0 else { throw XCTSkip("Metal GPU required") }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    DynamicGraph.setSeed(1)
+    let graph = DynamicGraph()
+    let channels = 128
+    let layers = 3
+    let (textLength, referenceLength) = (3, 4)
+    let segments: [(length: Int, image: Bool)] = [(textLength, false), (referenceLength, true)]
+    let prefixLength = textLength + referenceLength
+    let (batchSize, height, width) = (2, 2, 2)
+    typealias SourceLayer = (
+      targets: [String], layer: Int, rows: Int, columns: Int, outer: (Int, Int)
+    )
+    // Source layers in the source's row order, as the importer names them: block 2 is the fixed
+    // graph's K/V-only block, whose q only the image tokens use; layer 0 of the top-level
+    // embedders and modulations; ComfyUI's fused gate_up (gate first) in block 0 and the split
+    // projections in block 1.
+    let sourceLayers: [SourceLayer] = [
+      (["x_q"], 0, channels, channels, (4, 2)),
+      (["x_k"], 2, channels, channels, (2, 4)),
+      (["x_v"], 2, channels, channels, (8, 8)),
+      (["x_q"], 2, channels, channels, (4, 4)),
+      (["x_o"], 1, channels, channels, (2, 2)),
+      (["ffn_gate_proj", "ffn_up_proj"], 0, 6 * channels, channels, (8, 2)),
+      (["ffn_gate_proj"], 1, 3 * channels, channels, (4, 4)),
+      (["ffn_up_proj"], 1, 3 * channels, channels, (2, 8)),
+      (["ffn_down_proj"], 1, channels, 3 * channels, (4, 6)),
+      (["context_embedder_0"], 0, channels, 4_096, (2, 16)),
+      (["context_embedder_1"], 0, channels, channels, (4, 4)),
+      (["x_embedder"], 0, channels, 64, (4, 4)),
+      (["t_embedder_0"], 0, channels, 256, (2, 8)),
+      (["t_embedder_1"], 0, channels, channels, (8, 4)),
+      ((0..<4).map { "x_ada_ln_\($0)" }, 0, 4 * channels, channels, (8, 2)),
+      (["ada_ln_0"], 0, channels, channels, (2, 4)),
+      (["linear"], 0, 64, channels, (4, 4)),
+    ]
+    let mapping = [Int: Int](uniqueKeysWithValues: (0..<layers).map { ($0, $0) })
+    func build(fixed: Bool, _ configuration: LoRANetworkConfiguration?) -> Model {
+      if fixed {
+        if let configuration {
+          return LoRAQwenImage2_1Fixed(
+            Float16.self, batchSize: batchSize, textLength: textLength,
+            referenceLength: referenceLength, timesteps: 1, channels: channels, layers: layers,
+            segments: segments, usesFlashAttention: .scaleMerged,
+            LoRAConfiguration: configuration
+          ).1
+        }
+        return QwenImage2_1Fixed(
+          Float16.self, batchSize: batchSize, textLength: textLength,
+          referenceLength: referenceLength, timesteps: 1, channels: channels, layers: layers,
+          segments: segments, usesFlashAttention: .scaleMerged
+        ).1
+      }
+      if let configuration {
+        return LoRAQwenImage2_1(
+          Float16.self, batchSize: batchSize, height: height, width: width,
+          prefixLength: prefixLength, channels: channels, layers: layers,
+          usesFlashAttention: .scaleMerged, LoRAConfiguration: configuration
+        ).1
+      }
+      return QwenImage2_1(
+        Float16.self, batchSize: batchSize, height: height, width: width,
+        prefixLength: prefixLength, channels: channels, layers: layers,
+        usesFlashAttention: .scaleMerged
+      ).1
+    }
+    // Base weights and inputs of both graphs, from nnc's generator.
+    var inputs = [Bool: [DynamicGraph.AnyTensor]]()
+    var baselines = [Bool: [Tensor<Float>]]()
+    func basePath(fixed: Bool) -> String {
+      return directory.appendingPathComponent(fixed ? "fixed.ckpt" : "main.ckpt").path
+    }
+    func outputs(_ model: Model, fixed: Bool) -> [Tensor<Float>] {
+      let inputs = inputs[fixed]!
+      return model(inputs: inputs[0], Array(inputs.dropFirst())).map {
+        DynamicGraph.Tensor<Float>(from: $0.as(of: Float16.self)).toCPU().rawValue
+      }
+    }
+    for fixed in [true, false] {
+      inputs[fixed] = graph.withNoGrad {
+        let shapes: [(TensorShape, Bool)]
+        if fixed {
+          shapes = [
+            ([batchSize, textLength, 4_096], false), ([2, 256], false),
+            ([batchSize, prefixLength, 1, 128], true), ([referenceLength, 64], false),
+          ]
+        } else {
+          shapes =
+            [([batchSize, height, width, 64], false), ([batchSize, height * width, 1, 128], true)]
+            + Array(repeating: ([1, channels], false), count: 5)
+            + Array(
+              repeating: ([batchSize, prefixLength, channels / 128, 128], false),
+              count: 2 * layers)
+        }
+        return shapes.map { shape, isFloat -> DynamicGraph.AnyTensor in
+          if isFloat {
+            let input = graph.variable(.GPU(0), format: .NHWC, shape: shape, of: Float.self)
+            input.randn(std: 0.5)
+            return input
+          }
+          let input = graph.variable(.GPU(0), format: .NHWC, shape: shape, of: Float16.self)
+          input.randn(std: 0.5)
+          return input
+        }
+      }
+      baselines[fixed] = graph.withNoGrad {
+        let base = build(fixed: fixed, nil)
+        base.compile(inputs: inputs[fixed]!)
+        let result = outputs(base, fixed: fixed)
+        graph.openStore(basePath(fixed: fixed)) { $0.write("dit", model: base) }
+        return result
+      }
+    }
+    /// Writes `sourceLayers` as a LoKr file and as the dense deltas they make, and returns, for
+    /// each graph, how far the outputs moved from the base model and how far the branch and
+    /// `loKrDelta`'s merge are from the merged dense deltas, all summed over the outputs.
+    func compare(_ sourceLayers: [SourceLayer], weight: Float, name: String) -> (
+      paths: (lokr: String, diff: String), deltas: [String: [[Float]]],
+      results: [Bool: (changed: Double, error: Double, loKrError: Double)]
+    ) {
+      let loKrPath = directory.appendingPathComponent("\(name)-lokr.ckpt").path
+      let diffPath = directory.appendingPathComponent("\(name)-diff.ckpt").path
+      var deltas = [String: [[Float]]]()
+      graph.openStore(loKrPath) { lokr in
+        graph.openStore(diffPath) { diff in
+          for (index, layer) in sourceLayers.enumerated() {
+            let factors = writeFactors(
+              lokr, targets: layer.targets, layer: layer.layer, rows: layer.rows,
+              columns: layer.columns, outer: layer.outer,
+              outerRank: index % 2 == 0 ? nil : 2, innerRank: index % 3 == 0 ? 3 : nil)
+            let delta = kronecker(factors.w1, factors.w2)
+            let count = layer.rows / layer.targets.count
+            for (part, target) in layer.targets.enumerated() {
+              let slice = Array(delta[(part * count)..<((part + 1) * count)])
+              let key = "__dit__[t-\(target)-\(layer.layer)-0]"
+              deltas[key] = slice
+              diff.write(key, tensor: tensor(slice))
+            }
+          }
+        }
+      }
+      var configuration = LoRANetworkConfiguration(rank: 0, scale: 1, highPrecision: false)
+      configuration.lokr = LoKr.factors(graph, of: [loKrPath])
+      XCTAssertEqual(configuration.lokr.count, sourceLayers.count, name)
+      func lora(_ file: String) -> [LoRAConfiguration] {
+        return [
+          LoRAConfiguration(
+            file: file, weight: weight, version: .qwenImage2_1, isLoHa: false, modifier: .none,
+            mode: .all)
+        ]
+      }
+      func run(fixed: Bool, separate: Bool) -> [Tensor<Float>] {
+        return graph.withNoGrad {
+          let model = build(fixed: fixed, separate ? configuration : nil)
+          model.compile(inputs: inputs[fixed]!)
+          graph.openStore(basePath(fixed: fixed), flags: .readOnly) { store in
+            LoRALoader.openStore(graph, lora: lora(separate ? loKrPath : diffPath)) { loader in
+              store.read("dit", model: model) { name, dataType, format, shape in
+                if separate {
+                  return loader.concatenateLoRA(
+                    graph, LoRAMapping: mapping, filesRequireMerge: [:], name: name,
+                    store: store, dataType: dataType, format: format, shape: shape,
+                    of: Float16.self)
+                }
+                return loader.mergeLoRA(
+                  graph, name: name, store: store, dataType: dataType, shape: shape,
+                  of: Float16.self)
+              }
+            }
+          }
+          return outputs(model, fixed: fixed)
+        }
+      }
+      /// The base model with the LoKr merged into its weights by `loKrDelta`.
+      func runMergedFromLoKr(fixed: Bool) -> [Tensor<Float>] {
+        return graph.withNoGrad {
+          let model = build(fixed: fixed, nil)
+          model.compile(inputs: inputs[fixed]!)
+          graph.openStore(basePath(fixed: fixed), flags: .readOnly) { store in
+            LoRALoader.openStore(graph, lora: lora(loKrPath)) { loader in
+              store.read("dit", model: model) { name, dataType, _, shape in
+                guard
+                  let delta = loader.loKrDelta(
+                    graph, name: name, shape: shape, rows: { store.read(like: $0)?.shape[0] }),
+                  let base = store.read(name, kind: .CPU)
+                else { return .continue(name) }
+                let sum = Functional.add(
+                  left: graph.variable(Tensor<Float>(from: base)).toGPU(0),
+                  right: graph.variable(delta.toGPU(0)))
+                XCTAssertEqual(dataType, .Float16)
+                return .final(Tensor<Float16>(from: sum.rawValue.toCPU()))
+              }
+            }
+          }
+          return outputs(model, fixed: fixed)
+        }
+      }
+      var results = [Bool: (changed: Double, error: Double, loKrError: Double)]()
+      for fixed in [true, false] {
+        let baseline = baselines[fixed]!
+        let merged = run(fixed: fixed, separate: false)
+        let separate = run(fixed: fixed, separate: true)
+        let mergedFromLoKr = runMergedFromLoKr(fixed: fixed)
+        XCTAssertEqual(merged.count, baseline.count, name)
+        XCTAssertEqual(separate.count, baseline.count, name)
+        XCTAssertEqual(mergedFromLoKr.count, baseline.count, name)
+        var (changed, error, loKrError) = (0.0, 0.0, 0.0)
+        for (index, baseline) in baseline.enumerated() {
+          let count = baseline.shape.reduce(1, *)
+          let base = baseline.reshaped(.C(count))
+          let merged = merged[index].reshaped(.C(count))
+          let separate = separate[index].reshaped(.C(count))
+          let mergedFromLoKr = mergedFromLoKr[index].reshaped(.C(count))
+          for i in 0..<count {
+            changed += Double((merged[i] - base[i]) * (merged[i] - base[i]))
+            error += Double((merged[i] - separate[i]) * (merged[i] - separate[i]))
+            loKrError += Double((merged[i] - mergedFromLoKr[i]) * (merged[i] - mergedFromLoKr[i]))
+          }
+        }
+        XCTAssertTrue(
+          changed.isFinite && error.isFinite && loKrError.isFinite, "\(name) fixed: \(fixed)")
+        results[fixed] = (changed, error, loKrError)
+      }
+      return ((loKrPath, diffPath), deltas, results)
+    }
+    // All the layers at once: the outputs of both graphs (the fixed graph's five modulation tables
+    // and every block's K and V, and the prediction) move, and the branch and `loKrDelta`'s merge
+    // move them as the merged deltas do.
+    let all = compare(sourceLayers, weight: 0.7, name: "all")
+    for fixed in [true, false] {
+      let (changed, error, loKrError) = all.results[fixed]!
+      XCTAssertGreaterThan(changed, 0, "fixed: \(fixed)")
+      XCTAssertLessThan((error / changed).squareRoot(), 0.02, "fixed: \(fixed)")
+      XCTAssertLessThan((loKrError / changed).squareRoot(), 0.02, "fixed: \(fixed)")
+    }
+    // Each layer alone, which the sum above could hide: a branch missing from a graph would
+    // leave all of that graph's change as error.
+    for (index, layer) in sourceLayers.enumerated() {
+      let name = "\(layer.targets.joined(separator: "+"))~\(layer.layer)"
+      let results = compare([layer], weight: 4, name: "\(index)").results
+      XCTAssertGreaterThan(results.values.reduce(0) { $0 + $1.changed }, 0, name)
+      for (fixed, (changed, error, loKrError)) in results where changed > 0 {
+        XCTAssertLessThan((error / changed).squareRoot(), 0.1, "\(name) fixed: \(fixed)")
+        XCTAssertLessThan((loKrError / changed).squareRoot(), 0.1, "\(name) fixed: \(fixed)")
+      }
+      // Block 2 of the fixed graph makes only K and V, so its q acts on the image tokens alone.
+      if name == "x_q~2" {
+        XCTAssertEqual(results[true]?.changed, 0, name)
+      }
+    }
+    // `loKrDelta` keeps the source's rows for x_q (128 rows, which would take MiniMax H3's RoPE
+    // order were it named q), and splits the fused gate_up gate first.
+    let weight: Float = 0.7
+    LoRALoader.openStore(
+      graph,
+      lora: [
+        LoRAConfiguration(
+          file: all.paths.lokr, weight: weight, version: .qwenImage2_1, isLoHa: false,
+          modifier: .none, mode: .all)
+      ]
+    ) { loader in
+      let counts = [
+        "x_q": channels, "ffn_gate_proj": 3 * channels, "ffn_up_proj": 3 * channels,
+        "x_ada_ln_0": channels, "x_ada_ln_1": channels, "x_ada_ln_2": channels,
+        "x_ada_ln_3": channels,
+      ]
+      func rows(_ key: String) -> Int? {
+        let parts = key.components(separatedBy: "-")
+        return parts.count == 4 ? counts[String(parts[1])] : nil
+      }
+      for (target, layer) in [
+        ("x_q", 0), ("x_q", 2), ("ffn_gate_proj", 0), ("ffn_up_proj", 0), ("x_ada_ln_2", 0),
+      ] {
+        let name = "__dit__[t-\(target)-\(layer)-0]"
+        let count = counts[target]!
+        guard
+          let delta = loader.loKrDelta(graph, name: name, shape: [count, channels], rows: rows),
+          let reference = all.deltas[name]
+        else {
+          XCTFail("no delta for \(name)")
+          continue
+        }
+        var error: Float = 0
+        var magnitude: Float = 0
+        for r in 0..<count {
+          for c in 0..<channels {
+            let expected = weight * reference[r][c]
+            error += (delta[r, c] - expected) * (delta[r, c] - expected)
+            magnitude += expected * expected
+          }
+        }
+        XCTAssertGreaterThan(magnitude, 0, name)
+        XCTAssertLessThan((error / magnitude).squareRoot(), 1e-5, name)
+      }
+    }
+  }
+
   func testLoRAParametersAreNotCachedWithTheWeights() {
     for key in ["t-lokr~0~q+k+v~5~w1-0-0", "t-q-0-0lora_up-0-0", "t-x_q-0-0lora_down-0-0"] {
       XCTAssertTrue(WeightsCache.isLoRAParameter(key), key)

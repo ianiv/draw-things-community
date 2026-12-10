@@ -1764,11 +1764,15 @@ extension UNetFromNNC {
         ? min(tiledDiffusion.tileSize.height * 4, startHeight) : startHeight
       tiledAudioHeight = 0
       tileScaleFactor = 4
+      // LoKr layers only run separately (see `LoKrFactors`), whatever the preference.
+      let lokr = LoKr.factors(graph, of: lora.map { $0.file })
       didRunLoRASeparately =
-        !lora.isEmpty && rankOfLoRA > 0 && !isLoHa && runLoRASeparatelyIsPreferred
-        && canRunLoRASeparately
+        !lora.isEmpty && !isLoHa
+        && ((rankOfLoRA > 0 && runLoRASeparatelyIsPreferred && canRunLoRASeparately)
+          || !lokr.isEmpty)
       if didRunLoRASeparately {
         configuration.keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
+        configuration.lokr = lokr
         unet = .modelBuilder(
           ModelBuilder { _, inputs in
             LoRAQwenImage2_1(

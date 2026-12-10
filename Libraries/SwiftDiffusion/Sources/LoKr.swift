@@ -187,14 +187,22 @@ public enum LoKr {
   /// (`contiguous()`) costs several times the add on Metal. `reorder`, when given, maps a branch's
   /// output (and its row count) to the same rows in the engine's order for the targets it names,
   /// whose views are then taken from it; it runs once per branch whatever the number of targets.
+  ///
+  /// `inputIsMatrix`: `x` is [tokens, inputCount], which is viewed as [1, tokens, inputCount]
+  /// once a branch applies. `branch` can't reshape it directly: ccv keeps a view's strides when it
+  /// is reshaped to new dimensions of the same rank, which don't fit when `x` is itself a view
+  /// (an attention output). The view is only made for a branch, as a view nothing reads fails
+  /// the model's construction.
   public static func deltas(
     _ x: Model.IO, tokens: Int, inputCount: Int, layer: Int,
     targets: [(name: String, count: Int)], configuration: LoRANetworkConfiguration,
-    reorder: (targets: Set<String>, apply: (Model.IO, Int) -> Model.IO)? = nil
+    reorder: (targets: Set<String>, apply: (Model.IO, Int) -> Model.IO)? = nil,
+    inputIsMatrix: Bool = false
   ) -> [String: Model.IO] {
     guard !configuration.lokr.isEmpty else { return [:] }
     let counts = [String: Int](targets.map { ($0.name, $0.count) }) { v, _ in v }
     var result = [String: Model.IO]()
+    var input: Model.IO? = nil
     for (group, list) in configuration.lokr.sorted(by: { $0.key < $1.key }) {
       guard let (names, groupLayer) = parseGroupKey(group), groupLayer == layer else { continue }
       let sizes = names.compactMap { counts[$0] }
@@ -202,7 +210,9 @@ public enum LoKr {
       let rows = sizes.reduce(0, +)
       for factors in list {
         guard factors.inputCount == inputCount, factors.outputCount == rows else { continue }
-        let y = branch(x, tokens: tokens, factors: factors, group: group)
+        let branchInput = input ?? (inputIsMatrix ? x.reshaped([1, tokens, inputCount]) : x)
+        input = branchInput
+        let y = branch(branchInput, tokens: tokens, factors: factors, group: group)
         let reordered: Model.IO? = reorder.flatMap { reorder in
           names.contains(where: reorder.targets.contains) ? reorder.apply(y, rows) : nil
         }

@@ -2365,11 +2365,15 @@ extension UNetFixedEncoder {
       let isLoHa = lora.contains { $0.isLoHa }
       var configuration = LoRANetworkConfiguration(rank: rankOfLoRA, scale: 1, highPrecision: false)
       let runLoRASeparatelyIsPreferred = isQuantizedModel || externalOnDemand || isBF16
+      // LoKr layers only run separately (see `LoKrFactors`), whatever the preference.
+      let lokr = LoKr.factors(graph, of: lora.map { $0.file })
       let shouldRunLoRASeparately =
-        !lora.isEmpty && !isLoHa && runLoRASeparatelyIsPreferred && rankOfLoRA > 0
-        && canRunLoRASeparately
+        !lora.isEmpty && !isLoHa
+        && ((rankOfLoRA > 0 && runLoRASeparatelyIsPreferred && canRunLoRASeparately)
+          || !lokr.isEmpty)
       if shouldRunLoRASeparately {
         configuration.keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
+        configuration.lokr = lokr
         (_, fixed) = LoRAQwenImage2_1Fixed(
           FloatType.self, batchSize: branches,
           textLength: textLength, referenceLength: imageOffset, timesteps: timesteps.count,

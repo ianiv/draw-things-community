@@ -470,6 +470,16 @@ public func QwenImage2_1<T: TensorNumeric>(
   )
 }
 
+/// `base`, a dense layer's output [tokens, count], plus a LoKr delta from `LoKr.deltas`
+/// ([1, tokens, count], a strided view for a fused source layer), which is added in place rather
+/// than copied out.
+private func QwenImage2_1AddingLoKr(
+  _ base: Model.IO, _ delta: Model.IO?, tokens: Int, count: Int
+) -> Model.IO {
+  guard let delta else { return base }
+  return (base.reshaped([1, tokens, count]) + delta).reshaped([tokens, count])
+}
+
 private func LoRATransformerBlockFixed<T: TensorNumeric>(
   _ dataType: T.Type, prefix: String, layerIndex: Int, batchSize: Int, channels: Int, count: Int,
   segments: [(length: Int, image: Bool)], outputKVOnly: Bool,
@@ -485,16 +495,26 @@ private func LoRATransformerBlockFixed<T: TensorNumeric>(
   let heads = channels / 128
   let norm1 = LayerNorm(epsilon: 1e-6, axis: [1], elementwiseAffine: false)
   let attentionInput = norm1(x).to(T.dataType) .* scale1
+  let tokens = batchSize * count
+  let inputDeltas = LoKr.deltas(
+    attentionInput, tokens: tokens, inputCount: channels, layer: layerIndex,
+    targets: (outputKVOnly ? ["x_k", "x_v"] : ["x_q", "x_k", "x_v"]).map { ($0, channels) },
+    configuration: LoRAConfiguration, inputIsMatrix: true)
   let toKeys = LoRADense(
     count: channels, configuration: LoRAConfiguration, noBias: true, index: layerIndex, name: "x_k")
   let toValues = LoRADense(
     count: channels, configuration: LoRAConfiguration, noBias: true, index: layerIndex, name: "x_v")
   let normK = RMSNorm(epsilon: 1e-6, axis: [3], name: "x_norm_k")
   let keys = Functional.cmul(
-    left: normK(toKeys(attentionInput).reshaped([batchSize, count, heads, 128])),
+    left: normK(
+      QwenImage2_1AddingLoKr(
+        toKeys(attentionInput), inputDeltas["x_k"], tokens: tokens, count: channels
+      ).reshaped([batchSize, count, heads, 128])),
     right: rotary
   )
-  let values = toValues(attentionInput).reshaped([batchSize, count, heads, 128])
+  let values = QwenImage2_1AddingLoKr(
+    toValues(attentionInput), inputDeltas["x_v"], tokens: tokens, count: channels
+  ).reshaped([batchSize, count, heads, 128])
   if outputKVOnly {
     let mapper: ModelWeightMapper = { _ in
       var mapping = ModelWeightMapping()
@@ -509,7 +529,10 @@ private func LoRATransformerBlockFixed<T: TensorNumeric>(
     count: channels, configuration: LoRAConfiguration, noBias: true, index: layerIndex, name: "x_q")
   let normQ = RMSNorm(epsilon: 1e-6, axis: [3], name: "x_norm_q")
   var queries = Functional.cmul(
-    left: normQ(toQueries(attentionInput).reshaped([batchSize, count, heads, 128])),
+    left: normQ(
+      QwenImage2_1AddingLoKr(
+        toQueries(attentionInput), inputDeltas["x_q"], tokens: tokens, count: channels
+      ).reshaped([batchSize, count, heads, 128])),
     right: rotary
   )
   let attended: Model.IO
@@ -604,7 +627,12 @@ private func LoRATransformerBlockFixed<T: TensorNumeric>(
   }
   let unifyHeads = LoRADense(
     count: channels, configuration: LoRAConfiguration, noBias: true, index: layerIndex, name: "x_o")
-  var out = x + (unifyHeads(attended) .* gate1).to(of: x)
+  let outputDelta = LoKr.deltas(
+    attended, tokens: tokens, inputCount: channels, layer: layerIndex,
+    targets: [("x_o", channels)], configuration: LoRAConfiguration, inputIsMatrix: true)["x_o"]
+  let unified = QwenImage2_1AddingLoKr(
+    unifyHeads(attended), outputDelta, tokens: tokens, count: channels)
+  var out = x + (unified .* gate1).to(of: x)
   let norm2 = LayerNorm(epsilon: 1e-6, axis: [1], elementwiseAffine: false)
   let ffnInput = norm2(out).to(T.dataType) .* scale2
   let up = LoRADense(
@@ -616,8 +644,22 @@ private func LoRATransformerBlockFixed<T: TensorNumeric>(
   let down = LoRADense(
     count: channels, configuration: LoRAConfiguration, noBias: true, index: layerIndex,
     name: "ffn_down_proj")
-  let product = Functional.swishMul(value: up(ffnInput), gate: gate(ffnInput))
-  out = out + (down(product) .* gate2).to(of: out)
+  let ffnDeltas = LoKr.deltas(
+    ffnInput, tokens: tokens, inputCount: channels, layer: layerIndex,
+    targets: [("ffn_gate_proj", channels * 3), ("ffn_up_proj", channels * 3)],
+    configuration: LoRAConfiguration, inputIsMatrix: true)
+  let product = Functional.swishMul(
+    value: QwenImage2_1AddingLoKr(
+      up(ffnInput), ffnDeltas["ffn_up_proj"], tokens: tokens, count: channels * 3),
+    gate: QwenImage2_1AddingLoKr(
+      gate(ffnInput), ffnDeltas["ffn_gate_proj"], tokens: tokens, count: channels * 3))
+  let downDelta = LoKr.deltas(
+    product, tokens: tokens, inputCount: channels * 3, layer: layerIndex,
+    targets: [("ffn_down_proj", channels)], configuration: LoRAConfiguration,
+    inputIsMatrix: true)["ffn_down_proj"]
+  let projected = QwenImage2_1AddingLoKr(
+    down(product), downDelta, tokens: tokens, count: channels)
+  out = out + (projected .* gate2).to(of: out)
   let mapper: ModelWeightMapper = { _ in
     var mapping = ModelWeightMapping()
     mapping["\(prefix).attn.to_k.weight"] = [toKeys.weight.name]
@@ -655,21 +697,34 @@ private func LoRATransformerBlock<T: TensorNumeric>(
   let heads = channels / 128
   let norm1 = LayerNorm(epsilon: 1e-6, axis: [1], elementwiseAffine: false)
   let attentionInput = norm1(x).to(T.dataType) .* scale1
+  let tokens = batchSize * count
+  let inputDeltas = LoKr.deltas(
+    attentionInput, tokens: tokens, inputCount: channels, layer: layerIndex,
+    targets: ["x_q", "x_k", "x_v"].map { ($0, channels) }, configuration: LoRAConfiguration,
+    inputIsMatrix: true)
   let toKeys = LoRADense(
     count: channels, configuration: LoRAConfiguration, noBias: true, index: layerIndex, name: "x_k")
   let toValues = LoRADense(
     count: channels, configuration: LoRAConfiguration, noBias: true, index: layerIndex, name: "x_v")
   let normK = RMSNorm(epsilon: 1e-6, axis: [3], name: "x_norm_k")
   let keys = Functional.cmul(
-    left: normK(toKeys(attentionInput).reshaped([batchSize, count, heads, 128])),
+    left: normK(
+      QwenImage2_1AddingLoKr(
+        toKeys(attentionInput), inputDeltas["x_k"], tokens: tokens, count: channels
+      ).reshaped([batchSize, count, heads, 128])),
     right: rotary
   )
-  let values = toValues(attentionInput).reshaped([batchSize, count, heads, 128])
+  let values = QwenImage2_1AddingLoKr(
+    toValues(attentionInput), inputDeltas["x_v"], tokens: tokens, count: channels
+  ).reshaped([batchSize, count, heads, 128])
   let toQueries = LoRADense(
     count: channels, configuration: LoRAConfiguration, noBias: true, index: layerIndex, name: "x_q")
   let normQ = RMSNorm(epsilon: 1e-6, axis: [3], name: "x_norm_q")
   var queries = Functional.cmul(
-    left: normQ(toQueries(attentionInput).reshaped([batchSize, count, heads, 128])),
+    left: normQ(
+      QwenImage2_1AddingLoKr(
+        toQueries(attentionInput), inputDeltas["x_q"], tokens: tokens, count: channels
+      ).reshaped([batchSize, count, heads, 128])),
     right: rotary
   )
   // Both key sequences are already rotated at their original positions; append the cache.
@@ -726,7 +781,12 @@ private func LoRATransformerBlock<T: TensorNumeric>(
   }
   let unifyHeads = LoRADense(
     count: channels, configuration: LoRAConfiguration, noBias: true, index: layerIndex, name: "x_o")
-  var out = x + (unifyHeads(attended) .* gate1).to(of: x)
+  let outputDelta = LoKr.deltas(
+    attended, tokens: tokens, inputCount: channels, layer: layerIndex,
+    targets: [("x_o", channels)], configuration: LoRAConfiguration, inputIsMatrix: true)["x_o"]
+  let unified = QwenImage2_1AddingLoKr(
+    unifyHeads(attended), outputDelta, tokens: tokens, count: channels)
+  var out = x + (unified .* gate1).to(of: x)
   let norm2 = LayerNorm(epsilon: 1e-6, axis: [1], elementwiseAffine: false)
   let ffnInput = norm2(out).to(T.dataType) .* scale2
   let up = LoRADense(
@@ -738,8 +798,22 @@ private func LoRATransformerBlock<T: TensorNumeric>(
   let down = LoRADense(
     count: channels, configuration: LoRAConfiguration, noBias: true, index: layerIndex,
     name: "ffn_down_proj")
-  let product = Functional.swishMul(value: up(ffnInput), gate: gate(ffnInput))
-  out = out + (down(product) .* gate2).to(of: out)
+  let ffnDeltas = LoKr.deltas(
+    ffnInput, tokens: tokens, inputCount: channels, layer: layerIndex,
+    targets: [("ffn_gate_proj", channels * 3), ("ffn_up_proj", channels * 3)],
+    configuration: LoRAConfiguration, inputIsMatrix: true)
+  let product = Functional.swishMul(
+    value: QwenImage2_1AddingLoKr(
+      up(ffnInput), ffnDeltas["ffn_up_proj"], tokens: tokens, count: channels * 3),
+    gate: QwenImage2_1AddingLoKr(
+      gate(ffnInput), ffnDeltas["ffn_gate_proj"], tokens: tokens, count: channels * 3))
+  let downDelta = LoKr.deltas(
+    product, tokens: tokens, inputCount: channels * 3, layer: layerIndex,
+    targets: [("ffn_down_proj", channels)], configuration: LoRAConfiguration,
+    inputIsMatrix: true)["ffn_down_proj"]
+  let projected = QwenImage2_1AddingLoKr(
+    down(product), downDelta, tokens: tokens, count: channels)
+  out = out + (projected .* gate2).to(of: out)
   let mapper: ModelWeightMapper = { _ in
     var mapping = ModelWeightMapping()
     mapping["\(prefix).attn.to_k.weight"] = [toKeys.weight.name]
@@ -782,7 +856,20 @@ public func LoRAQwenImage2_1Fixed<T: TensorNumeric>(
     count: channels, configuration: LoRAConfiguration, noBias: true, name: "t_embedder_0")
   let time2 = LoRADense(
     count: channels, configuration: LoRAConfiguration, noBias: true, name: "t_embedder_1")
-  let temb = time2(time0(time).swish())
+  // The top-level layers are layer 0 of their LoKr groups.
+  func projected(_ layer: Model, _ input: Model.IO, name: String, tokens: Int, inputCount: Int)
+    -> Model.IO
+  {
+    let delta = LoKr.deltas(
+      input, tokens: tokens, inputCount: inputCount, layer: 0, targets: [(name, channels)],
+      configuration: LoRAConfiguration, inputIsMatrix: true)[name]
+    return QwenImage2_1AddingLoKr(layer(input), delta, tokens: tokens, count: channels)
+  }
+  let timeRows = timesteps + 1
+  let temb = projected(
+    time2,
+    projected(time0, time, name: "t_embedder_0", tokens: timeRows, inputCount: 256).swish(),
+    name: "t_embedder_1", tokens: timeRows, inputCount: channels)
   let modulationInput = temb.swish()
   let modulation = (0..<4).map {
     LoRADense(
@@ -790,12 +877,20 @@ public func LoRAQwenImage2_1Fixed<T: TensorNumeric>(
   }
   let finalModulation = LoRADense(
     count: channels, configuration: LoRAConfiguration, noBias: true, name: "ada_ln_0")
+  let modulationDeltas = LoKr.deltas(
+    modulationInput, tokens: timeRows, inputCount: channels, layer: 0,
+    targets: ((0..<4).map { "x_ada_ln_\($0)" } + ["ada_ln_0"]).map { ($0, channels) },
+    configuration: LoRAConfiguration, inputIsMatrix: true)
+  func modulated(_ layer: Model, _ name: String) -> Model.IO {
+    return QwenImage2_1AddingLoKr(
+      layer(modulationInput), modulationDeltas[name], tokens: timeRows, count: channels)
+  }
   let tables = [
-    1 + modulation[0](modulationInput),
-    modulation[1](modulationInput).tanh(),
-    1 + modulation[2](modulationInput),
-    modulation[3](modulationInput).tanh(),
-    1 + finalModulation(modulationInput),
+    1 + modulated(modulation[0], "x_ada_ln_0"),
+    modulated(modulation[1], "x_ada_ln_1").tanh(),
+    1 + modulated(modulation[2], "x_ada_ln_2"),
+    modulated(modulation[3], "x_ada_ln_3").tanh(),
+    1 + modulated(finalModulation, "ada_ln_0"),
   ]
   let outputs = tables.map {
     $0.reshaped([timesteps, channels], strides: [channels, 1]).contiguous()
@@ -803,11 +898,17 @@ public func LoRAQwenImage2_1Fixed<T: TensorNumeric>(
   let prefixModulation = tables.prefix(4).map {
     $0.reshaped([1, channels], offset: [timesteps, 0], strides: [channels, 1]).contiguous()
   }
-  let encodedText = textOut(
+  let textTokens = batchSize * textLength
+  let encodedText = projected(
+    textOut,
     GELU(approximate: .tanh)(
-      textIn(
-        textNorm(context.reshaped([batchSize * textLength, 4096])))))
-  let encodedReference = xEmbedder.map { $0(reference) }
+      projected(
+        textIn, textNorm(context.reshaped([textTokens, 4096])), name: "context_embedder_0",
+        tokens: textTokens, inputCount: 4096)),
+    name: "context_embedder_1", tokens: textTokens, inputCount: channels)
+  let encodedReference = xEmbedder.map {
+    projected($0, reference, name: "x_embedder", tokens: referenceLength, inputCount: 64)
+  }
   var prefixes = [Model.IO]()
   for batch in 0..<batchSize {
     var textOffset = batch * textLength
@@ -886,7 +987,13 @@ public func LoRAQwenImage2_1<T: TensorNumeric>(
     count: channels, configuration: LoRAConfiguration, noBias: true, name: "x_embedder")
   let normFinal = LayerNorm(epsilon: 1e-6, axis: [1], elementwiseAffine: false)
   let projOut = LoRADense(count: 64, configuration: LoRAConfiguration, noBias: true, name: "linear")
-  var out = xEmbedder(x.reshaped([batchSize * count, 64])).to(.Float32)
+  let tokens = batchSize * count
+  let input = x.reshaped([tokens, 64])
+  let inputDelta = LoKr.deltas(
+    input, tokens: tokens, inputCount: 64, layer: 0, targets: [("x_embedder", channels)],
+    configuration: LoRAConfiguration, inputIsMatrix: true)["x_embedder"]
+  var out = QwenImage2_1AddingLoKr(xEmbedder(input), inputDelta, tokens: tokens, count: channels)
+    .to(.Float32)
   var mappers = [ModelWeightMapper]()
   for i in 0..<layers {
     let (mapper, block) = LoRATransformerBlock(
@@ -899,8 +1006,13 @@ public func LoRAQwenImage2_1<T: TensorNumeric>(
     out = block(
       [out, rotary] + Array(modulation.prefix(4)) + [cachedKVs[2 * i], cachedKVs[2 * i + 1]])
   }
-  out = projOut(normFinal(out).to(T.dataType) .* modulation[4])
-    .reshaped([batchSize, height, width, 64])
+  let outputInput = normFinal(out).to(T.dataType) .* modulation[4]
+  out = QwenImage2_1AddingLoKr(
+    projOut(outputInput),
+    LoKr.deltas(
+      outputInput, tokens: tokens, inputCount: channels, layer: 0, targets: [("linear", 64)],
+      configuration: LoRAConfiguration, inputIsMatrix: true)["linear"], tokens: tokens, count: 64
+  ).reshaped([batchSize, height, width, 64])
   let mapper: ModelWeightMapper = { format in
     var mapping = ModelWeightMapping()
     for mapper in mappers { mapping.merge(mapper(format)) { v, _ in v } }
