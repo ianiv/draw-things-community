@@ -187,6 +187,282 @@ final class QwenImage2_1LoRATests: XCTestCase {
     }
   }
 
+  private func writeSafeTensors(to url: URL, _ tensors: [(String, [Int], [Float])]) throws {
+    var header = [String: Any]()
+    var data = Data()
+    for (key, shape, values) in tensors {
+      precondition(shape.reduce(1, *) == values.count)
+      let start = data.count
+      values.withUnsafeBytes { data.append(contentsOf: $0) }
+      header[key] = ["dtype": "F32", "shape": shape, "data_offsets": [start, data.count]]
+    }
+    var json = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys])
+    while json.count % 8 != 0 { json.append(0x20) }
+    var length = UInt64(json.count).littleEndian
+    var file = withUnsafeBytes(of: &length) { Data($0) }
+    file.append(json)
+    file.append(data)
+    try file.write(to: url)
+  }
+
+  /// Runs `body` with LoRAs written to a temporary folder.
+  private func withImportDirectory(_ body: (URL) throws -> Void) throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let previousUrls = ModelZoo.externalUrls
+    let previousPreference = ModelZoo.isExternalUrlsPreferred
+    ModelZoo.isExternalUrlsPreferred = true
+    ModelZoo.externalUrls = [directory]
+    defer {
+      ModelZoo.externalUrls = previousUrls
+      ModelZoo.isExternalUrlsPreferred = previousPreference
+      try? FileManager.default.removeItem(at: directory)
+    }
+    try body(directory)
+  }
+
+  /// One LoKr source layer's factors: `outer` is W1 (m × n) and `inner` W2 (p × q), each full or,
+  /// with a rank, its A · B.
+  private struct LoKrLayer {
+    var module: String
+    var group: String
+    var outer: (Int, Int)
+    var inner: (Int, Int)
+    var outerRank: Int? = nil
+    var innerRank: Int? = nil
+    var alpha: Float? = nil
+
+    var factorNames: [String] {
+      (outerRank == nil ? ["w1"] : ["w1_a", "w1_b"])
+        + (innerRank == nil ? ["w2"] : ["w2_a", "w2_b"])
+    }
+
+    func shape(_ factor: String) -> [Int] {
+      switch factor {
+      case "w1": return [outer.0, outer.1]
+      case "w1_a": return [outer.0, outerRank!]
+      case "w1_b": return [outerRank!, outer.1]
+      case "w2": return [inner.0, inner.1]
+      case "w2_a": return [inner.0, innerRank!]
+      default: return [innerRank!, inner.1]
+      }
+    }
+
+    /// Element i of every factor is 1 + (i % 7) / 64.
+    func tensors() -> [(String, [Int], [Float])] {
+      var result = factorNames.map { factor -> (String, [Int], [Float]) in
+        let shape = shape(factor)
+        return (
+          "\(module).lokr_\(factor)", shape,
+          (0..<shape.reduce(1, *)).map { 1 + Float($0 % 7) / 64 }
+        )
+      }
+      if let alpha { result.append(("\(module).alpha", [], [alpha])) }
+      return result
+    }
+  }
+
+  private func storedTensors(_ path: String) -> [String: Tensor<Float>] {
+    var tensors = [String: Tensor<Float>]()
+    DynamicGraph().openStore(path, flags: .readOnly) { store in
+      for key in store.keys {
+        tensors[key] = store.read(key).map { Tensor<Float>(from: $0) }
+      }
+    }
+    return tensors
+  }
+
+  func testLoKrImportNamesEveryLayer() throws {
+    // Every key format the importer reads (kohya, LyCORIS, PEFT, ComfyUI with and without
+    // `model.`, diffusers' `transformer.` and plain), the fused gate_up, the top-level layers,
+    // and layers it has no weight for (a norm, an unknown name), which are skipped.
+    let layers: [LoKrLayer] = [
+      LoKrLayer(
+        module: "lora_unet_transformer_blocks_0_attn_to_q", group: "x_q~0", outer: (4, 4),
+        inner: (1_024, 1_024), outerRank: 1, innerRank: 2, alpha: 4),
+      LoKrLayer(
+        module: "lycoris_transformer_blocks_1_attn_to_k", group: "x_k~1", outer: (4, 4),
+        inner: (1_024, 1_024), innerRank: 2),
+      LoKrLayer(
+        module: "diffusion_model.transformer_blocks.2.img_mlp.gate_up",
+        group: "ffn_gate_proj+ffn_up_proj~2", outer: (8, 8), inner: (3_072, 512), innerRank: 2,
+        alpha: 1),
+      LoKrLayer(
+        module: "model.diffusion_model.transformer_blocks.3.attn.to_out.0", group: "x_o~3",
+        outer: (4, 4), inner: (1_024, 1_024), innerRank: 2),
+      LoKrLayer(
+        module: "transformer.transformer_blocks.4.img_mlp.gate_layer", group: "ffn_gate_proj~4",
+        outer: (4, 4), inner: (3_072, 1_024), innerRank: 2),
+      LoKrLayer(
+        module: "transformer_blocks.4.img_mlp.proj", group: "ffn_up_proj~4", outer: (4, 4),
+        inner: (3_072, 1_024), innerRank: 2),
+      LoKrLayer(
+        module: "diffusion_model.transformer_blocks.31.img_mlp.out", group: "ffn_down_proj~31",
+        outer: (4, 4), inner: (1_024, 3_072), innerRank: 2),
+      LoKrLayer(
+        module: "diffusion_model.transformer_blocks.31.attn.to_v", group: "x_v~31",
+        outer: (4, 4), inner: (1_024, 1_024), innerRank: 2),
+      LoKrLayer(
+        module: "diffusion_model.modulation.1",
+        group: "x_ada_ln_0+x_ada_ln_1+x_ada_ln_2+x_ada_ln_3~0", outer: (4, 4),
+        inner: (4_096, 1_024), innerRank: 2),
+      LoKrLayer(
+        module: "diffusion_model.img_in", group: "x_embedder~0", outer: (4, 4), inner: (1_024, 16),
+        outerRank: 1, alpha: 3),
+      LoKrLayer(
+        module: "diffusion_model.proj_out", group: "linear~0", outer: (4, 4), inner: (16, 1_024)),
+      LoKrLayer(
+        module: "lora_unet_txt_in_in_layer", group: "context_embedder_0~0", outer: (4, 4),
+        inner: (1_024, 1_024), innerRank: 2),
+      LoKrLayer(
+        module: "diffusion_model.txt_in.out_layer", group: "context_embedder_1~0", outer: (4, 4),
+        inner: (1_024, 1_024), innerRank: 2),
+      LoKrLayer(
+        module: "diffusion_model.time_text_embed.timestep_embedder.linear_1",
+        group: "t_embedder_0~0", outer: (4, 4), inner: (1_024, 64)),
+      LoKrLayer(
+        module: "diffusion_model.time_text_embed.timestep_embedder.linear_2",
+        group: "t_embedder_1~0", outer: (4, 4), inner: (1_024, 1_024), innerRank: 2),
+      LoKrLayer(
+        module: "diffusion_model.norm_out.linear", group: "ada_ln_0~0", outer: (4, 4),
+        inner: (1_024, 1_024), innerRank: 2),
+      LoKrLayer(
+        module: "diffusion_model.transformer_blocks.5.attn.norm_q", group: "", outer: (2, 2),
+        inner: (64, 1)),
+      LoKrLayer(
+        module: "diffusion_model.unknown_layer", group: "", outer: (4, 4), inner: (1_024, 1_024),
+        innerRank: 2),
+    ]
+    try withImportDirectory { directory in
+      let source = directory.appendingPathComponent("lokr.safetensors")
+      try writeSafeTensors(to: source, layers.flatMap { $0.tensors() })
+      let (version, embedding, _, loHa) = try LoRAImporter.import(
+        downloadedFile: source.path, name: "Qwen 2.1 LoKr", filename: "lokr.ckpt",
+        scaleFactor: 1, forceVersion: nil, progress: { _ in })
+      XCTAssertEqual(version, .qwenImage2_1)
+      XCTAssertFalse(embedding)
+      XCTAssertFalse(loHa)
+      let path = directory.appendingPathComponent("lokr.ckpt").path
+      let tensors = storedTensors(path)
+      let expected = Set(
+        layers.filter { !$0.group.isEmpty }.flatMap { layer in
+          layer.factorNames.map { "__dit__[lokr~\(layer.group)]__\($0)__" }
+        })
+      XCTAssertEqual(Set(tensors.keys), expected)
+      // alpha / rank of the last low-rank factor goes on the outer factor; with both factors full
+      // there is no rank, so no alpha either.
+      for (group, factor, scale) in [
+        ("x_q~0", "w1_a", Float(4) / 2), ("ffn_gate_proj+ffn_up_proj~2", "w1", Float(1) / 2),
+        ("x_embedder~0", "w1_a", Float(3)), ("linear~0", "w1", Float(1)),
+        ("x_k~1", "w1", Float(1)),
+      ] {
+        guard let tensor = tensors["__dit__[lokr~\(group)]__\(factor)__"] else {
+          XCTFail("No \(factor) for \(group)")
+          continue
+        }
+        for row in 1..<3 {
+          XCTAssertEqual(
+            tensor[row, 0], (1 + Float((row * tensor.shape[1]) % 7) / 64) * scale,
+            accuracy: 1e-2, group)
+        }
+      }
+      // The inner factors are copied as they are.
+      if let inner = tensors["__dit__[lokr~linear~0]__w2__"] {
+        XCTAssertEqual(Array(inner.shape), [16, 1_024])
+        XCTAssertEqual(inner[0, 5], 1 + 5 / 64, accuracy: 1e-2)
+      } else {
+        XCTFail("No w2 for linear~0")
+      }
+      let factors = LoKr.factors(DynamicGraph(), of: [path])
+      XCTAssertEqual(factors["ffn_gate_proj+ffn_up_proj~2"]?.first?.outputCount, 24_576)
+      XCTAssertEqual(factors["ffn_gate_proj+ffn_up_proj~2"]?.first?.inputCount, 4_096)
+      XCTAssertEqual(factors["ffn_down_proj~31"]?.first?.inputCount, 12_288)
+      XCTAssertEqual(
+        factors["x_ada_ln_0+x_ada_ln_1+x_ada_ln_2+x_ada_ln_3~0"]?.first?.outputCount, 16_384)
+      XCTAssertEqual(factors["x_embedder~0"]?.first?.inputCount, 64)
+      XCTAssertEqual(factors["x_q~0"]?.first?.outerRank, 1)
+    }
+  }
+
+  func testLoKrWithOnlyAttentionIsDetected() throws {
+    try withImportDirectory { directory in
+      let source = directory.appendingPathComponent("attention.safetensors")
+      let layers = ["q", "k", "v"].map {
+        LoKrLayer(
+          module: "lora_unet_transformer_blocks_31_attn_to_\($0)", group: "x_\($0)~31",
+          outer: (4, 4), inner: (1_024, 1_024), innerRank: 2)
+      }
+      try writeSafeTensors(to: source, layers.flatMap { $0.tensors() })
+      let (version, _, _, _) = try LoRAImporter.import(
+        downloadedFile: source.path, name: "Qwen 2.1 attention LoKr", filename: "attention.ckpt",
+        scaleFactor: 1, forceVersion: nil, progress: { _ in })
+      XCTAssertEqual(version, .qwenImage2_1)
+      XCTAssertEqual(
+        Set(storedTensors(directory.appendingPathComponent("attention.ckpt").path).keys),
+        Set(layers.flatMap { layer in
+          layer.factorNames.map { "__dit__[lokr~\(layer.group)]__\($0)__" }
+        }))
+    }
+  }
+
+  func testLoKrImportRefusesWhatItCannotRun() throws {
+    let mapped = LoKrLayer(
+      module: "diffusion_model.transformer_blocks.2.img_mlp.gate_up", group: "", outer: (8, 8),
+      inner: (3_072, 512), innerRank: 2)
+    let cases: [(String, [(String, [Int], [Float])], String, LoRAImporter.UnsupportedLoKrReason)] =
+      [
+        (
+          "dora",
+          mapped.tensors() + [
+            ("diffusion_model.transformer_blocks.2.img_mlp.gate_up.dora_scale", [24_576, 1],
+             Array(repeating: 1, count: 24_576))
+          ],
+          "diffusion_model.transformer_blocks.2.img_mlp.gate_up", .doRA
+        ),
+        (
+          "tucker",
+          mapped.tensors() + [
+            ("diffusion_model.transformer_blocks.3.attn.to_q.lokr_w1", [4, 4],
+             Array(repeating: 1, count: 16)),
+            ("diffusion_model.transformer_blocks.3.attn.to_q.lokr_w2", [64, 64],
+             Array(repeating: 1, count: 4_096)),
+            ("diffusion_model.transformer_blocks.3.attn.to_q.lokr_t2", [16, 16, 1, 1],
+             Array(repeating: 1, count: 256)),
+          ],
+          "diffusion_model.transformer_blocks.3.attn.to_q", .tucker
+        ),
+        (
+          "nothing",
+          LoKrLayer(
+            module: "diffusion_model.unknown_layer", group: "", outer: (4, 4),
+            inner: (1_024, 1_024), innerRank: 2
+          ).tensors(),
+          "diffusion_model.unknown_layer", .noMatchingLayers
+        ),
+      ]
+    try withImportDirectory { directory in
+      for (name, tensors, module, reason) in cases {
+        let source = directory.appendingPathComponent("\(name).safetensors")
+        try writeSafeTensors(to: source, tensors)
+        XCTAssertThrowsError(
+          try LoRAImporter.import(
+            downloadedFile: source.path, name: name, filename: "\(name).ckpt", scaleFactor: 1,
+            forceVersion: .qwenImage2_1, progress: { _ in }), name
+        ) { error in
+          guard case .unsupportedLoKr(let actualModule, let actualReason)? =
+            error as? LoRAImporter.Error
+          else {
+            XCTFail("\(name): \(error)")
+            return
+          }
+          XCTAssertEqual(actualModule, module, name)
+          XCTAssertEqual(actualReason, reason, name)
+          XCTAssertTrue(error.localizedDescription.contains(module), name)
+        }
+      }
+    }
+  }
+
   func testPublishedAdapterMergedAndSeparateInference() throws {
     let environment = ProcessInfo.processInfo.environment
     guard let checkpoint = environment["QWEN_IMAGE_2_1_CHECKPOINT"],

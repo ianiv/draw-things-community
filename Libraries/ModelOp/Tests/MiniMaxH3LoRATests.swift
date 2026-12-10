@@ -112,8 +112,8 @@ final class MiniMaxH3LoRATests: XCTestCase {
       (0..<count).map { base + Float($0 % 7) / 64 }
     }
     let source = directory.appendingPathComponent("lokr.safetensors")
-    // ComfyUI's fused layers, LyCORIS's underscored diffusers names, a refiner layer, and a
-    // convolution-style factor that MiniMax H3 has no layer for.
+    // ComfyUI's fused layers, LyCORIS's underscored diffusers names, a refiner layer under
+    // ComfyUI's `model.` prefix, and a layer MiniMax H3 has no weight for, which is skipped.
     try writeSafeTensors(
       to: source,
       [
@@ -128,14 +128,16 @@ final class MiniMaxH3LoRATests: XCTestCase {
         ("lycoris_transformer_blocks_1_attn_to_q.lokr_w1_b", [1, 4], values(4, 0.5)),
         ("lycoris_transformer_blocks_1_attn_to_q.lokr_w2", [1_792, 1_344], values(2_408_448, 0.1)),
         ("lycoris_transformer_blocks_1_attn_to_q.alpha", [], [2]),
-        ("diffusion_model.token_refiner.blocks.0.attn.out_proj.lokr_w1", [8, 8], values(64, 1)),
         (
-          "diffusion_model.token_refiner.blocks.0.attn.out_proj.lokr_w2", [672, 896],
+          "model.diffusion_model.token_refiner.blocks.0.attn.out_proj.lokr_w1", [8, 8],
+          values(64, 1)
+        ),
+        (
+          "model.diffusion_model.token_refiner.blocks.0.attn.out_proj.lokr_w2", [672, 896],
           values(602_112, 0.1)
         ),
-        ("diffusion_model.blocks.2.attn.out_proj.lokr_w1", [8, 8], values(64, 1)),
-        ("diffusion_model.blocks.2.attn.out_proj.lokr_w2", [672, 896], values(602_112, 0.1)),
-        ("diffusion_model.blocks.2.attn.out_proj.lokr_t2", [672, 896], values(602_112, 0.1)),
+        ("diffusion_model.blocks.2.attn.unknown_proj.lokr_w1", [8, 8], values(64, 1)),
+        ("diffusion_model.blocks.2.attn.unknown_proj.lokr_w2", [672, 896], values(602_112, 0.1)),
       ])
     let graph = DynamicGraph()
     for forceVersion in [nil, ModelVersion.minimaxH3Image] {
@@ -183,6 +185,39 @@ final class MiniMaxH3LoRATests: XCTestCase {
       XCTAssertEqual(factors["gate+up~0"]?.first?.outputCount, 28_672)
       XCTAssertEqual(factors["q~1"]?.first?.outerRank, 1)
       XCTAssertEqual(factors["refiner_o~0"]?.first?.inputCount, 7_168)
+    }
+    // A Tucker core (convolution layers) or DoRA can't run beside the base layer, so such a file
+    // is refused rather than imported in part.
+    for (name, extra, reason) in [
+      (
+        "tucker", ("diffusion_model.blocks.0.mlp.fc1.lokr_t2", [8, 8, 1, 1], values(64, 1)),
+        LoRAImporter.UnsupportedLoKrReason.tucker
+      ),
+      (
+        "dora", ("diffusion_model.blocks.0.mlp.fc1.dora_scale", [28_672, 1], values(28_672, 1)),
+        .doRA
+      ),
+    ] {
+      let refused = directory.appendingPathComponent("\(name).safetensors")
+      try writeSafeTensors(
+        to: refused,
+        [
+          ("diffusion_model.blocks.0.mlp.fc1.lokr_w1", [8, 8], values(64, 2)),
+          ("diffusion_model.blocks.0.mlp.fc1.lokr_w2", [3_584, 672], values(2_408_448, 0.125)),
+          extra,
+        ])
+      XCTAssertThrowsError(
+        try LoRAImporter.import(
+          downloadedFile: refused.path, name: name, filename: "\(name).ckpt", scaleFactor: 1,
+          forceVersion: .minimaxH3, progress: { _ in }), name
+      ) { error in
+        guard case .unsupportedLoKr(let module, let actual)? = error as? LoRAImporter.Error else {
+          XCTFail("\(name): \(error)")
+          return
+        }
+        XCTAssertEqual(module, "diffusion_model.blocks.0.mlp.fc1", name)
+        XCTAssertEqual(actual, reason, name)
+      }
     }
   }
 

@@ -9,6 +9,18 @@ import ZIPFoundation
 public enum LoRAImporter {
   public enum Error: Swift.Error {
     case modelVersionFailed
+    /// A LyCORIS LoKr file that can't be imported. `module` is the source layer that shows it, or
+    /// for `.noMatchingLayers` the first of the file's LoKr layers.
+    case unsupportedLoKr(module: String, reason: UnsupportedLoKrReason)
+  }
+  public enum UnsupportedLoKrReason: Equatable, Sendable {
+    /// DoRA (`dora_scale`) normalizes and rescales the merged weight, which a branch beside the
+    /// base layer can't do.
+    case doRA
+    /// A Tucker core (`lokr_t2`) factors a convolution kernel.
+    case tucker
+    /// None of the file's LoKr layers is one the model has.
+    case noMatchingLayers
   }
   public static func modelWeightsMapping(
     by version: ModelVersion, qkNorm: Bool, dualAttentionLayers: [Int], format: [ModelWeightFormat]
@@ -1578,7 +1590,34 @@ public enum LoRAImporter {
           && (key.contains("transformer_blocks_31_attn_to_")
             || key.contains("transformer_blocks_31_img_mlp_"))
       }
-      if isQwenImage2_1 {
+      // LoKr factors have no fixed shape either, but their columns multiply to the layer's input
+      // width: 4,096 into the attention and the MLP, 12,288 into its output. Layer names unique to
+      // Qwen Image 2.1's MLP, or its attention in block 31 with no block 32, tell it apart.
+      let hasBlock32 = stateDict.keys.contains {
+        $0.contains("blocks_32_") || $0.contains("blocks.32.")
+      }
+      let isQwenImage2_1LoKr = stateDict.keys.contains { key in
+        guard let range = key.range(of: ".lokr_w1", options: .backwards) else { return false }
+        let module = String(key[..<range.lowerBound])
+        func columns(_ factor: String) -> Int? {
+          if let full = stateDict["\(module).lokr_\(factor)"], full.shape.count == 2 {
+            return full.shape[1]
+          }
+          guard let b = stateDict["\(module).lokr_\(factor)_b"], b.shape.count == 2 else {
+            return nil
+          }
+          return b.shape[1]
+        }
+        guard let outer = columns("w1"), let inner = columns("w2") else { return false }
+        let flat = module.replacingOccurrences(of: ".", with: "_")
+        let input = outer * inner
+        return (flat.hasSuffix("_img_mlp_out") && input == 12_288)
+          || (input == 4_096
+            && (flat.hasSuffix("_img_mlp_gate_layer") || flat.hasSuffix("_img_mlp_gate_up")
+              || flat.hasSuffix("_img_mlp_proj")
+              || (flat.contains("blocks_31_attn_to_") && !hasBlock32)))
+      }
+      if isQwenImage2_1 || isQwenImage2_1LoKr {
         return forceVersionOr(.qwenImage2_1)
       }
       if isErnieImage {
@@ -2926,8 +2965,10 @@ public enum LoRAImporter {
         // LyCORIS LoKr layers keep their two factors: they run as a branch beside the base
         // layers (`LoKr.branch`), never merged. A source layer that feeds several engine weights
         // (the fused `qkv_proj` and `fc1`) is stored once, naming those weights (`LoKr.key`).
-        // Follows ComfyUI's `comfy/weight_adapter/lokr.py` for the factors and their scale.
-        func importLoKr() throws {
+        // Follows ComfyUI's `comfy/weight_adapter/lokr.py` for the factors and their scale, and
+        // like ComfyUI skips the layers it can't use, refusing only factorings it can't run
+        // (DoRA, Tucker) and files none of whose layers it can.
+        func importLoKr(supportedTargets: (String) -> Bool) throws {
           let factorNames: Set<String> = ["w1", "w1_a", "w1_b", "w2", "w2_a", "w2_b", "t2"]
           var modules = [String: [String: TensorDescriptor]]()
           for (key, descriptor) in stateDict {
@@ -2936,12 +2977,24 @@ public enum LoRAImporter {
             guard factorNames.contains(factor) else { continue }
             modules[String(key[..<range.lowerBound]), default: [:]][factor] = descriptor
           }
-          let supportedTargets: Set<String> = ["q", "k", "v", "o", "up", "gate", "down"]
-          for (module, factors) in modules.sorted(by: { $0.key < $1.key }) {
-            // `t2` is the Tucker core of convolution layers, which MiniMax H3 doesn't adapt.
-            guard factors["t2"] == nil else { continue }
+          let sortedModules = modules.sorted(by: { $0.key < $1.key })
+          for (module, factors) in sortedModules {
+            if stateDict[module + ".dora_scale"] != nil {
+              throw Error.unsupportedLoKr(module: module, reason: .doRA)
+            }
+            if factors["t2"] != nil {
+              throw Error.unsupportedLoKr(module: module, reason: .tucker)
+            }
+          }
+          var didImport = false
+          for (module, factors) in sortedModules {
+            // `deriveUpKeys` drops at most two leading components, so ComfyUI's
+            // `model.diffusion_model.` comes off first.
+            let name =
+              module.hasPrefix("model.diffusion_model.")
+              ? String(module.dropFirst("model.".count)) : module
             let newKeys = deriveUpKeys(
-              (module.replacingOccurrences(of: ".", with: "_") + ".lokr_w1").components(
+              (name.replacingOccurrences(of: ".", with: "_") + ".lokr_w1").components(
                 separatedBy: "_"))
             let prefix: String
             let unetParams: ModelWeightElement
@@ -2967,9 +3020,7 @@ public enum LoRAImporter {
               layers.insert(layer)
             }
             guard !targets.isEmpty, layers.count == 1, let layer = layers.first,
-              targets.allSatisfy({
-                supportedTargets.contains($0.hasPrefix("refiner_") ? String($0.dropFirst(8)) : $0)
-              })
+              targets.allSatisfy(supportedTargets)
             else { continue }
             func read(_ factor: String) throws -> Tensor<Float>? {
               guard let descriptor = factors[factor], descriptor.shape.count == 2 else {
@@ -3009,10 +3060,29 @@ public enum LoRAImporter {
                 LoKr.key(modelPrefix: prefix, targets: targets, layer: layer, factor: factor),
                 tensor: Tensor<FloatType>(from: value))
             }
+            didImport = true
+          }
+          if let (module, _) = sortedModules.first, !didImport {
+            throw Error.unsupportedLoKr(module: module, reason: .noMatchingLayers)
           }
         }
-        if modelVersion == .minimaxH3 || modelVersion == .minimaxH3Image {
-          try importLoKr()
+        switch modelVersion {
+        case .minimaxH3, .minimaxH3Image:
+          // The token refiner's layers are its own `refiner_` copies of the blocks' ones.
+          let targets: Set<String> = ["q", "k", "v", "o", "up", "gate", "down"]
+          try importLoKr {
+            targets.contains($0.hasPrefix("refiner_") ? String($0.dropFirst(8)) : $0)
+          }
+        case .qwenImage2_1:
+          let targets: Set<String> = [
+            "x_q", "x_k", "x_v", "x_o", "ffn_gate_proj", "ffn_up_proj", "ffn_down_proj",
+            "x_embedder", "context_embedder_0", "context_embedder_1", "t_embedder_0",
+            "t_embedder_1", "x_ada_ln_0", "x_ada_ln_1", "x_ada_ln_2", "x_ada_ln_3", "ada_ln_0",
+            "linear",
+          ]
+          try importLoKr { targets.contains($0) }
+        default:
+          break
         }
         for diagonalDownForRedefine in diagonalDownsForRedefine {
           guard let descriptor = stateDict[diagonalDownForRedefine.0 + "lora_up.weight"] else {
@@ -3053,5 +3123,23 @@ public enum LoRAImporter {
       }
     }
     return (modelVersion, didImportTIEmbedding, textEmbeddingLength, isLoHa)
+  }
+}
+
+extension LoRAImporter.Error: LocalizedError {
+  public var errorDescription: String? {
+    switch self {
+    case .modelVersionFailed:
+      return nil
+    case .unsupportedLoKr(let module, .doRA):
+      return "This LoKr uses DoRA (weight-decomposed) layers, which can't be imported "
+        + "(\(module))."
+    case .unsupportedLoKr(let module, .tucker):
+      return "This LoKr uses Tucker-decomposed (convolution) layers, which can't be imported "
+        + "(\(module))."
+    case .unsupportedLoKr(let module, .noMatchingLayers):
+      return "None of this LoKr's layers match a layer of the model, so there is nothing to "
+        + "import (\(module))."
+    }
   }
 }
