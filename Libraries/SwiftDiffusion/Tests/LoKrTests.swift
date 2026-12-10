@@ -620,43 +620,60 @@ final class LoKrTests: XCTestCase {
       (["linear"], 0, 64, channels, (4, 4)),
     ]
     let mapping = [Int: Int](uniqueKeysWithValues: (0..<layers).map { ($0, $0) })
-    func build(fixed: Bool, _ configuration: LoRANetworkConfiguration?) -> Model {
+    func build(
+      fixed: Bool, _ configuration: LoRANetworkConfiguration?, attention: FlashAttentionLevel
+    ) -> Model {
       if fixed {
         if let configuration {
           return LoRAQwenImage2_1Fixed(
             Float16.self, batchSize: batchSize, textLength: textLength,
             referenceLength: referenceLength, timesteps: 1, channels: channels, layers: layers,
-            segments: segments, usesFlashAttention: .scaleMerged,
+            segments: segments, usesFlashAttention: attention,
             LoRAConfiguration: configuration
           ).1
         }
         return QwenImage2_1Fixed(
           Float16.self, batchSize: batchSize, textLength: textLength,
           referenceLength: referenceLength, timesteps: 1, channels: channels, layers: layers,
-          segments: segments, usesFlashAttention: .scaleMerged
+          segments: segments, usesFlashAttention: attention
         ).1
       }
       if let configuration {
         return LoRAQwenImage2_1(
           Float16.self, batchSize: batchSize, height: height, width: width,
           prefixLength: prefixLength, channels: channels, layers: layers,
-          usesFlashAttention: .scaleMerged, LoRAConfiguration: configuration
+          usesFlashAttention: attention, LoRAConfiguration: configuration
         ).1
       }
       return QwenImage2_1(
         Float16.self, batchSize: batchSize, height: height, width: width,
         prefixLength: prefixLength, channels: channels, layers: layers,
-        usesFlashAttention: .scaleMerged
+        usesFlashAttention: attention
       ).1
     }
-    // Base weights and inputs of both graphs, from nnc's generator.
+    // Base weights and inputs of both graphs, from nnc's generator. Without flash attention
+    // (`.none`) the fixed graph also takes its attention mask, after the rotary embedding.
     var inputs = [Bool: [DynamicGraph.AnyTensor]]()
-    var baselines = [Bool: [Tensor<Float>]]()
-    func basePath(fixed: Bool) -> String {
-      return directory.appendingPathComponent(fixed ? "fixed.ckpt" : "main.ckpt").path
+    var baselines = [String: [Tensor<Float>]]()
+    let mask = graph.variable(
+      Tensor<Float16>(
+        from: QwenImage2_1AttentionMask(
+          segments.map { QwenImage2_1Segment(image: $0.image, length: $0.length, sourceOffset: 0) })
+      ).toGPU(0))
+    func modelInputs(fixed: Bool, attention: FlashAttentionLevel) -> [DynamicGraph.AnyTensor] {
+      var inputs = inputs[fixed]!
+      if fixed && attention == .none { inputs.insert(mask, at: 3) }
+      return inputs
     }
-    func outputs(_ model: Model, fixed: Bool) -> [Tensor<Float>] {
-      let inputs = inputs[fixed]!
+    func baseName(fixed: Bool, attention: FlashAttentionLevel) -> String {
+      return "\(fixed ? "fixed" : "main")-\(attention)"
+    }
+    func basePath(fixed: Bool, attention: FlashAttentionLevel) -> String {
+      let name = baseName(fixed: fixed, attention: attention)
+      return directory.appendingPathComponent(name + ".ckpt").path
+    }
+    func outputs(_ model: Model, fixed: Bool, attention: FlashAttentionLevel) -> [Tensor<Float>] {
+      let inputs = modelInputs(fixed: fixed, attention: attention)
       return model(inputs: inputs[0], Array(inputs.dropFirst())).map {
         DynamicGraph.Tensor<Float>(from: $0.as(of: Float16.self)).toCPU().rawValue
       }
@@ -690,18 +707,25 @@ final class LoKrTests: XCTestCase {
           return input
         }
       }
-      baselines[fixed] = graph.withNoGrad {
-        let base = build(fixed: fixed, nil)
-        base.compile(inputs: inputs[fixed]!)
-        let result = outputs(base, fixed: fixed)
-        graph.openStore(basePath(fixed: fixed)) { $0.write("dit", model: base) }
-        return result
+      for attention in [FlashAttentionLevel.scaleMerged, .none] {
+        baselines[baseName(fixed: fixed, attention: attention)] = graph.withNoGrad {
+          let base = build(fixed: fixed, nil, attention: attention)
+          base.compile(inputs: modelInputs(fixed: fixed, attention: attention))
+          let result = outputs(base, fixed: fixed, attention: attention)
+          graph.openStore(basePath(fixed: fixed, attention: attention)) {
+            $0.write("dit", model: base)
+          }
+          return result
+        }
       }
     }
     /// Writes `sourceLayers` as a LoKr file and as the dense deltas they make, and returns, for
     /// each graph, how far the outputs moved from the base model and how far the branch and
     /// `loKrDelta`'s merge are from the merged dense deltas, all summed over the outputs.
-    func compare(_ sourceLayers: [SourceLayer], weight: Float, name: String) -> (
+    func compare(
+      _ sourceLayers: [SourceLayer], weight: Float, name: String,
+      attention: FlashAttentionLevel = .scaleMerged
+    ) -> (
       paths: (lokr: String, diff: String), deltas: [String: [[Float]]],
       results: [Bool: (changed: Double, error: Double, loKrError: Double)]
     ) {
@@ -738,9 +762,9 @@ final class LoKrTests: XCTestCase {
       }
       func run(fixed: Bool, separate: Bool) -> [Tensor<Float>] {
         return graph.withNoGrad {
-          let model = build(fixed: fixed, separate ? configuration : nil)
-          model.compile(inputs: inputs[fixed]!)
-          graph.openStore(basePath(fixed: fixed), flags: .readOnly) { store in
+          let model = build(fixed: fixed, separate ? configuration : nil, attention: attention)
+          model.compile(inputs: modelInputs(fixed: fixed, attention: attention))
+          graph.openStore(basePath(fixed: fixed, attention: attention), flags: .readOnly) { store in
             LoRALoader.openStore(graph, lora: lora(separate ? loKrPath : diffPath)) { loader in
               store.read("dit", model: model) { name, dataType, format, shape in
                 if separate {
@@ -755,15 +779,15 @@ final class LoKrTests: XCTestCase {
               }
             }
           }
-          return outputs(model, fixed: fixed)
+          return outputs(model, fixed: fixed, attention: attention)
         }
       }
       /// The base model with the LoKr merged into its weights by `loKrDelta`.
       func runMergedFromLoKr(fixed: Bool) -> [Tensor<Float>] {
         return graph.withNoGrad {
-          let model = build(fixed: fixed, nil)
-          model.compile(inputs: inputs[fixed]!)
-          graph.openStore(basePath(fixed: fixed), flags: .readOnly) { store in
+          let model = build(fixed: fixed, nil, attention: attention)
+          model.compile(inputs: modelInputs(fixed: fixed, attention: attention))
+          graph.openStore(basePath(fixed: fixed, attention: attention), flags: .readOnly) { store in
             LoRALoader.openStore(graph, lora: lora(loKrPath)) { loader in
               store.read("dit", model: model) { name, dataType, _, shape in
                 guard
@@ -779,12 +803,12 @@ final class LoKrTests: XCTestCase {
               }
             }
           }
-          return outputs(model, fixed: fixed)
+          return outputs(model, fixed: fixed, attention: attention)
         }
       }
       var results = [Bool: (changed: Double, error: Double, loKrError: Double)]()
       for fixed in [true, false] {
-        let baseline = baselines[fixed]!
+        let baseline = baselines[baseName(fixed: fixed, attention: attention)]!
         let merged = run(fixed: fixed, separate: false)
         let separate = run(fixed: fixed, separate: true)
         let mergedFromLoKr = runMergedFromLoKr(fixed: fixed)
@@ -812,28 +836,47 @@ final class LoKrTests: XCTestCase {
     }
     // All the layers at once: the outputs of both graphs (the fixed graph's five modulation tables
     // and every block's K and V, and the prediction) move, and the branch and `loKrDelta`'s merge
-    // move them as the merged deltas do.
+    // move them as the merged deltas do, also without flash attention, where the attention
+    // output x_o reads is a view (transposed, then reshaped).
+    // The limits are about 3x the FP16 rounding these inputs give.
     let all = compare(sourceLayers, weight: 0.7, name: "all")
-    for fixed in [true, false] {
-      let (changed, error, loKrError) = all.results[fixed]!
-      XCTAssertGreaterThan(changed, 0, "fixed: \(fixed)")
-      XCTAssertLessThan((error / changed).squareRoot(), 0.02, "fixed: \(fixed)")
-      XCTAssertLessThan((loKrError / changed).squareRoot(), 0.02, "fixed: \(fixed)")
+    let allWithoutFlash = compare(sourceLayers, weight: 0.7, name: "all-none", attention: .none)
+    for (attention, comparison) in [("scaleMerged", all), ("none", allWithoutFlash)] {
+      for fixed in [true, false] {
+        let (changed, error, loKrError) = comparison.results[fixed]!
+        let label = "\(attention) fixed: \(fixed)"
+        XCTAssertGreaterThan(changed, 0, label)
+        XCTAssertLessThan((error / changed).squareRoot(), 0.02, label)
+        XCTAssertLessThan((loKrError / changed).squareRoot(), 0.02, label)
+      }
     }
     // Each layer alone, which the sum above could hide: a branch missing from a graph would
-    // leave all of that graph's change as error.
+    // leave all of that graph's change as error. Through the attention's softmax the image tokens
+    // round several times more than elsewhere.
     for (index, layer) in sourceLayers.enumerated() {
       let name = "\(layer.targets.joined(separator: "+"))~\(layer.layer)"
       let results = compare([layer], weight: 4, name: "\(index)").results
       XCTAssertGreaterThan(results.values.reduce(0) { $0 + $1.changed }, 0, name)
+      let limit = ["x_q", "x_k", "x_v", "x_o"].contains(layer.targets[0]) ? 0.1 : 0.035
       for (fixed, (changed, error, loKrError)) in results where changed > 0 {
-        XCTAssertLessThan((error / changed).squareRoot(), 0.1, "\(name) fixed: \(fixed)")
-        XCTAssertLessThan((loKrError / changed).squareRoot(), 0.1, "\(name) fixed: \(fixed)")
+        XCTAssertLessThan((error / changed).squareRoot(), limit, "\(name) fixed: \(fixed)")
+        XCTAssertLessThan((loKrError / changed).squareRoot(), limit, "\(name) fixed: \(fixed)")
       }
       // Block 2 of the fixed graph makes only K and V, so its q acts on the image tokens alone.
       if name == "x_q~2" {
         XCTAssertEqual(results[true]?.changed, 0, name)
       }
+    }
+    // x_o alone without flash attention, in both graphs.
+    let outputProjection = try XCTUnwrap(sourceLayers.first { $0.targets == ["x_o"] })
+    let withoutFlash = compare(
+      [outputProjection], weight: 4, name: "x_o-none", attention: .none
+    ).results
+    for fixed in [true, false] {
+      let (changed, error, loKrError) = try XCTUnwrap(withoutFlash[fixed])
+      XCTAssertGreaterThan(changed, 0, "x_o none fixed: \(fixed)")
+      XCTAssertLessThan((error / changed).squareRoot(), 0.05, "x_o none fixed: \(fixed)")
+      XCTAssertLessThan((loKrError / changed).squareRoot(), 0.05, "x_o none fixed: \(fixed)")
     }
     // `loKrDelta` keeps the source's rows for x_q (128 rows, which would take MiniMax H3's RoPE
     // order were it named q), and splits the fused gate_up gate first.
