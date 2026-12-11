@@ -288,7 +288,10 @@ public enum LoRAImporter {
     case .ideogram4:
       (unetMapper, unet) = Ideogram4(
         batchSize: 1, height: 64, width: 64, textLength: 128, usesFlashAttention: .scale1)
-      (unetFixedMapper, unetFixed) = Ideogram4Fixed(timesteps: 1)
+      // Compiled as Ideogram 4.6 dev with references, so `ref_latent_proj` maps too; 4.0 shares
+      // every other name.
+      (unetFixedMapper, unetFixed) = Ideogram4Fixed(
+        timesteps: 1, hasReferenceConditioning: true, hasReferences: true)
     case .krea2:
       (unetMapper, unet) = Krea2(
         batchSize: 1, height: 64, width: 64, textLength: 128, usesFlashAttention: .scale1)
@@ -727,10 +730,16 @@ public enum LoRAImporter {
         isGuidanceEmbedEnabled = false
         let textLength = 128
         let imageLength = 32 * 32
+        let referenceLength = 16 * 16
+        // The inputs UNetFixedEncoder gives Ideogram4Fixed for a 4.6 dev run with references.
         crossattn = [
           graph.variable(.CPU, .HWC(1, textLength, 4096), of: FloatType.self),
           graph.variable(Ideogram4IndicatorIDs(textLength: textLength, imageLength: 0)),
           graph.variable(Ideogram4IndicatorIDs(textLength: 0, imageLength: imageLength)),
+          graph.variable(Ideogram4IndicatorIDs(textLength: imageLength, imageLength: 0)),
+          graph.variable(.CPU, .HWC(1, referenceLength, 512), of: FloatType.self),
+          graph.variable(Ideogram4IndicatorIDs(textLength: 0, imageLength: referenceLength)),
+          graph.variable(Ideogram4IndicatorIDs(textLength: referenceLength, imageLength: 0)),
           graph.variable(Ideogram4TimeEmbedding(timestep: 1, of: FloatType.self)),
         ]
         tEmb = nil
@@ -1584,6 +1593,27 @@ public enum LoRAImporter {
       }
       if isMiniMaxH3 || isMiniMaxH3LoKr {
         return forceVersionOr(.minimaxH3)
+      }
+      // Ideogram 4's blocks share Z Image's layer names, so its 4,608-wide inputs (512 into the
+      // modulation) tell it apart from Z Image's 3,840. Only Ideogram 4.6 dev has `ref_latent_proj`.
+      let isIdeogram4 = stateDict.contains { key, descriptor in
+        let flat = key.replacingOccurrences(of: ".", with: "_")
+        if flat.contains("ref_latent_proj") {
+          return true
+        }
+        let suffix = ".lora_down.weight"
+        guard key.hasSuffix(suffix) else { return false }
+        let module = String(flat.dropLast(suffix.count))
+        guard module.contains("layers_") else { return false }
+        if module.hasSuffix("_adaln_modulation") {
+          return descriptor.shape.last == 512
+        }
+        return descriptor.shape.last == 4_608
+          && (module.hasSuffix("_attention_qkv") || module.hasSuffix("_attention_to_q")
+            || module.hasSuffix("_feed_forward_w1") || module.hasSuffix("_feed_forward_w3"))
+      }
+      if isIdeogram4 {
+        return forceVersionOr(.ideogram4)
       }
       let isQwenImage2_1 = stateDict.contains { key, descriptor in
         descriptor.shape.last == 4096 && key.hasSuffix(".lora_down.weight")
