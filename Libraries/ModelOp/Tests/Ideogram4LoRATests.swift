@@ -214,6 +214,107 @@ final class Ideogram4LoRATests: XCTestCase {
     }
   }
 
+  /// LoKr factors whose columns multiply to `input`: W1 4 × 4 and W2 (output / 4) × (input / 4)
+  /// as a rank-2 product.
+  private func lokrLayer(_ module: String, input: Int, output: Int) -> [(String, [Int], [Float])] {
+    [
+      ("\(module).lokr_w1", [4, 4], Array(repeating: 1, count: 16)),
+      ("\(module).lokr_w2_a", [output / 4, 2], Array(repeating: 0.125, count: output / 2)),
+      ("\(module).lokr_w2_b", [2, input / 4], Array(repeating: 0.125, count: input / 2)),
+    ]
+  }
+
+  private func lohaLayer(_ module: String, input: Int, output: Int) -> [(String, [Int], [Float])] {
+    ["w1", "w2"].flatMap { factor -> [(String, [Int], [Float])] in
+      [
+        ("\(module).hada_\(factor)_a", [output, 2], Array(repeating: 0.125, count: output * 2)),
+        ("\(module).hada_\(factor)_b", [2, input], Array(repeating: 0.125, count: input * 2)),
+      ]
+    }
+  }
+
+  private func detectedVersion(_ tensors: [(String, [Int], [Float])])
+    throws -> ModelVersion
+  {
+    var version: ModelVersion? = nil
+    try withImportDirectory { directory in
+      let source = directory.appendingPathComponent("lora.safetensors")
+      try writeSafeTensors(to: source, tensors)
+      version = try importLoRA(source, into: directory)
+    }
+    return try XCTUnwrap(version)
+  }
+
+  func testKohyaNamesAreDetected() throws {
+    try withImportDirectory { directory in
+      let source = directory.appendingPathComponent("kohya.safetensors")
+      try writeSafeTensors(
+        to: source,
+        [
+          ("lora_unet_layers_3_attention_qkv.lora_down.weight", [2, 4_608]),
+          ("lora_unet_layers_3_attention_qkv.lora_up.weight", [13_824, 2]),
+          ("lora_unet_layers_3_feed_forward_w2.lora_down.weight", [2, 12_288]),
+          ("lora_unet_layers_3_feed_forward_w2.lora_up.weight", [4_608, 2]),
+        ].map { ($0.0, $0.1, Array(repeating: Float(0.125), count: $0.1.reduce(1, *))) })
+      XCTAssertEqual(try importLoRA(source, into: directory), .ideogram4)
+      let tensors = storedTensors(directory.appendingPathComponent("lora.ckpt").path)
+      XCTAssertEqual(tensors.keys.filter { $0.hasSuffix("__up__") }.count, 4)
+    }
+  }
+
+  func testPartialModulesAreDetected() throws {
+    let prefix = "transformer.layers.2.attention"
+    XCTAssertEqual(
+      try detectedVersion(
+        layer("\(prefix).to_k", input: 4_608, output: 4_608)
+          + layer("\(prefix).to_v", input: 4_608, output: 4_608)
+          + layer("\(prefix).to_out.0", input: 4_608, output: 4_608)), .ideogram4)
+    XCTAssertEqual(
+      try detectedVersion(
+        layer("diffusion_model.layers.4.feed_forward.w2", input: 12_288, output: 4_608)),
+      .ideogram4)
+    XCTAssertEqual(
+      try detectedVersion(
+        layer("diffusion_model.layers.4.attention.o", input: 4_608, output: 4_608)),
+      .ideogram4)
+  }
+
+  func testLoKrAndLoHaAreDetected() throws {
+    XCTAssertEqual(
+      try detectedVersion(
+        lokrLayer("diffusion_model.layers.5.attention.o", input: 4_608, output: 4_608)
+          + lokrLayer("diffusion_model.layers.5.feed_forward.w2", input: 12_288, output: 4_608)),
+      .ideogram4)
+    // Block 31 alone says Ideogram 4, whatever the widths.
+    XCTAssertEqual(
+      try detectedVersion(
+        lokrLayer("lycoris_layers_31_attention_o", input: 4_608, output: 4_608)), .ideogram4)
+    XCTAssertEqual(
+      try detectedVersion(
+        lohaLayer("diffusion_model.layers.6.feed_forward.w1", input: 4_608, output: 12_288)),
+      .ideogram4)
+  }
+
+  func testZImageLoKrStaysZImage() throws {
+    XCTAssertEqual(
+      try detectedVersion(
+        lokrLayer("diffusion_model.layers.29.feed_forward.w3", input: 3_840, output: 10_240)
+          + lokrLayer("diffusion_model.layers.0.attention.to_out.0", input: 3_840, output: 3_840)),
+      .zImage)
+  }
+
+  /// Ernie Image's blocks are `layers_N_self_attention_` and `layers_N_mlp_`, 4,096 wide, and it
+  /// has 36 of them, so blocks 30 to 33 must not read as Ideogram 4's.
+  func testErnieImageIsNotIdeogram() throws {
+    XCTAssertEqual(
+      try detectedVersion(
+        [31, 33, 35].flatMap { block in
+          layer(
+            "diffusion_model.layers.\(block).self_attention.to_q", input: 4_096, output: 4_096)
+            + layer("diffusion_model.layers.\(block).mlp.linear_fc2", input: 12_288, output: 4_096)
+        }), .ernieImage)
+  }
+
   /// Ideogram 4.0 runs `Ideogram4Fixed` without references and 4.6 dev with them; a LoRA imported
   /// against the 4.6 graph must name every shared layer as the 4.0 graph does.
   func testFixedNamesAgreeWithAndWithoutReferences() {

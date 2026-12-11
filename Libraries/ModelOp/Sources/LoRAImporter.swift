@@ -733,7 +733,7 @@ public enum LoRAImporter {
         let referenceLength = 16 * 16
         // The inputs UNetFixedEncoder gives Ideogram4Fixed for a 4.6 dev run with references.
         crossattn = [
-          graph.variable(.CPU, .HWC(1, textLength, 4096), of: FloatType.self),
+          graph.variable(.CPU, .HWC(1, textLength, 13 * 4_096), of: FloatType.self),
           graph.variable(Ideogram4IndicatorIDs(textLength: textLength, imageLength: 0)),
           graph.variable(Ideogram4IndicatorIDs(textLength: 0, imageLength: imageLength)),
           graph.variable(Ideogram4IndicatorIDs(textLength: imageLength, imageLength: 0)),
@@ -1594,23 +1594,66 @@ public enum LoRAImporter {
       if isMiniMaxH3 || isMiniMaxH3LoKr {
         return forceVersionOr(.minimaxH3)
       }
-      // Ideogram 4's blocks share Z Image's layer names, so its 4,608-wide inputs (512 into the
-      // modulation) tell it apart from Z Image's 3,840. Only Ideogram 4.6 dev has `ref_latent_proj`.
+      // Ideogram 4's blocks share Z Image's layer names. Its last four blocks (Z Image has 30, it
+      // has 34) or its input widths tell them apart: 4,608 into the attention, w1 and w3, 12,288
+      // into w2 and 512 into the modulation, where Z Image's are 3,840, 10,240 and 256. LoRA, LoHa
+      // and LoKr layers all say their input width. Only Ideogram 4.6 dev has `ref_latent_proj`.
+      // The module must follow the block index directly, which keeps out Ernie Image's
+      // `layers_N_self_attention_`.
+      let ideogram4LastBlocks = try! NSRegularExpression(
+        pattern: "(^|_)layers_3[0-3]_(attention_|feed_forward_|adaln_modulation)")
+      let ideogram4Module = try! NSRegularExpression(
+        pattern:
+          "(^|_)layers_[0-9]+_(attention_(qkv|o|to_q|to_k|to_v|to_out_0)|feed_forward_w[123]|adaln_modulation)$"
+      )
+      func lokrInputWidth(_ module: String) -> Int? {
+        func columns(_ factor: String) -> Int? {
+          if let full = stateDict["\(module).lokr_\(factor)"], full.shape.count == 2 {
+            return full.shape[1]
+          }
+          guard let b = stateDict["\(module).lokr_\(factor)_b"], b.shape.count == 2 else {
+            return nil
+          }
+          return b.shape[1]
+        }
+        guard let outer = columns("w1"), let inner = columns("w2") else { return nil }
+        return outer * inner
+      }
       let isIdeogram4 = stateDict.contains { key, descriptor in
         let flat = key.replacingOccurrences(of: ".", with: "_")
-        if flat.contains("ref_latent_proj") {
+        let range = NSRange(flat.startIndex..., in: flat)
+        if flat.contains("ref_latent_proj")
+          || ideogram4LastBlocks.firstMatch(in: flat, range: range) != nil
+        {
           return true
         }
-        let suffix = ".lora_down.weight"
-        guard key.hasSuffix(suffix) else { return false }
-        let module = String(flat.dropLast(suffix.count))
-        guard module.contains("layers_") else { return false }
-        if module.hasSuffix("_adaln_modulation") {
-          return descriptor.shape.last == 512
+        let module: String
+        let width: Int?
+        if let suffix = [".lora_down.weight", ".hada_w1_b", ".hada_w2_b"].first(where: {
+          key.hasSuffix($0)
+        }) {
+          module = String(key.dropLast(suffix.count))
+          width = descriptor.shape.last
+        } else if let suffix = [".lokr_w1", ".lokr_w1_a"].first(where: { key.hasSuffix($0) }) {
+          module = String(key.dropLast(suffix.count))
+          width = lokrInputWidth(module)
+        } else {
+          return false
         }
-        return descriptor.shape.last == 4_608
-          && (module.hasSuffix("_attention_qkv") || module.hasSuffix("_attention_to_q")
-            || module.hasSuffix("_feed_forward_w1") || module.hasSuffix("_feed_forward_w3"))
+        let flatModule = module.replacingOccurrences(of: ".", with: "_")
+        guard let width,
+          let match = ideogram4Module.firstMatch(
+            in: flatModule, range: NSRange(flatModule.startIndex..., in: flatModule)),
+          let componentRange = Range(match.range(at: 2), in: flatModule)
+        else { return false }
+        switch flatModule[componentRange] {
+        case "adaln_modulation":
+          return width == 512
+        case "feed_forward_w2":
+          return width == 12_288
+        default:
+          return width == 4_608
+        }
       }
       if isIdeogram4 {
         return forceVersionOr(.ideogram4)
