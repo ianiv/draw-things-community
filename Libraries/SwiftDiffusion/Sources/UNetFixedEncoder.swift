@@ -3674,11 +3674,13 @@ extension UNetFixedEncoder {
             reference[0..<shape[0], index..<(index + shape[1]), 0..<shape[2]] = refLatent
             index += shape[1]
           }
-          if shape[0] < cBatchSize {
+          // UNetFromNNC runs FLUX.2's CFG halves as separate passes, each over half the text batch.
+          let referenceBatchSize = isCfgEnabled ? cBatchSize / 2 : cBatchSize
+          if shape[0] < referenceBatchSize {
             let oldReference = reference
             reference = graph.variable(
-              .GPU(0), .HWC(cBatchSize, sequenceLength, shape[2]), of: FloatType.self)
-            for i in 0..<cBatchSize {
+              .GPU(0), .HWC(referenceBatchSize, sequenceLength, shape[2]), of: FloatType.self)
+            for i in 0..<referenceBatchSize {
               reference[i..<(i + 1), 0..<sequenceLength, 0..<shape[2]] =
                 oldReference[0..<1, 0..<sequenceLength, 0..<shape[2]]
             }
