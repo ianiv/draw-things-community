@@ -129,3 +129,173 @@ extension Ideogram4FixedTests {
     }
   }
 }
+
+extension Ideogram4FixedTests {
+  /// `LoRAIdeogram4Fixed` with no LoRA layers, and with LoRA layers whose up projections are
+  /// zero, gives `Ideogram4Fixed`'s outputs, from the same random weights.
+  func testLoRAFixedWithoutLoRAMatchesFixedForIdeogram4_0() throws {
+    try compareLoRAFixed(hasReferenceConditioning: false, hasReferences: false)
+  }
+
+  func testLoRAFixedWithoutLoRAMatchesFixedForIdeogram4_6() throws {
+    try compareLoRAFixed(hasReferenceConditioning: true, hasReferences: false)
+  }
+
+  func testLoRAFixedWithoutLoRAMatchesFixedForIdeogram4_6References() throws {
+    try compareLoRAFixed(hasReferenceConditioning: true, hasReferences: true)
+  }
+
+  private func compareLoRAFixed(hasReferenceConditioning: Bool, hasReferences: Bool) throws {
+    let textLength = 4
+    let imageLength = 16
+    let referenceLength = 6
+    do {
+      let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(
+        "ideogram4-lora-fixed-\(UUID().uuidString)")
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let path = directory.appendingPathComponent("weights.ckpt").path
+      let graph = DynamicGraph()
+      graph.withNoGrad {
+        var text = Tensor<FloatType>(.CPU, .HWC(1, textLength, 64))
+        for i in 0..<textLength {
+          for j in 0..<64 { text[0, i, j] = FloatType(sin(Float(i * 64 + j) * 0.37)) }
+        }
+        var references = Tensor<FloatType>(.CPU, .HWC(1, referenceLength, 512))
+        for i in 0..<referenceLength {
+          for j in 0..<512 {
+            references[0, i, j] = FloatType(0.5 + 0.5 * cos(Float(i * 512 + j) * 0.11))
+          }
+        }
+        var inputs: [DynamicGraph.AnyTensor] = [
+          graph.variable(text.toGPU(0)),
+          graph.variable(Ideogram4IndicatorIDs(textLength: textLength, imageLength: 0).toGPU(0)),
+          graph.variable(Ideogram4IndicatorIDs(textLength: 0, imageLength: imageLength).toGPU(0)),
+        ]
+        if hasReferenceConditioning {
+          inputs.append(
+            graph.variable(
+              Ideogram4IndicatorIDs(textLength: imageLength, imageLength: 0).toGPU(0)))
+        }
+        if hasReferences {
+          inputs += [
+            graph.variable(references.toGPU(0)),
+            graph.variable(
+              Ideogram4IndicatorIDs(textLength: 0, imageLength: referenceLength).toGPU(0)),
+            graph.variable(
+              Ideogram4IndicatorIDs(textLength: referenceLength, imageLength: 0).toGPU(0)),
+          ]
+        }
+        inputs.append(
+          graph.variable(Ideogram4TimeEmbedding(timestep: 0.5, of: FloatType.self).toGPU(0)))
+        func run(_ model: Model) -> [Tensor<Float>] {
+          model(inputs: inputs[0], Array(inputs[1...])).map {
+            Tensor<Float>(from: $0.as(of: FloatType.self).rawValue.toCPU())
+          }
+        }
+        let (_, fixed) = Ideogram4Fixed(
+          timesteps: 1, hasReferenceConditioning: hasReferenceConditioning,
+          hasReferences: hasReferences)
+        // As UNetFixedEncoder runs it.
+        fixed.maxConcurrency = .limit(4)
+        fixed.compile(inputs: inputs)
+        // The weights are those ccv initializes the model with on its first run.
+        let expected = run(fixed)
+        graph.openStore(path) { $0.write("dit", model: fixed) }
+        XCTAssertEqual(expected.count, 2 + 34 * 4 + 1)
+        let keys =
+          ["ada_ln_0-3-0", "ada_ln_2-33-0", "llm_cond_proj-0-0", "t_embedding_mlp_in-0-0"]
+          + (hasReferences ? ["ref_latent_proj-0-0"] : [])
+        for rank in [0, 2] {
+          let configuration = LoRANetworkConfiguration(
+            rank: rank, scale: 1, highPrecision: false, keys: keys)
+          let (_, loraFixed) = LoRAIdeogram4Fixed(
+            timesteps: 1, hasReferenceConditioning: hasReferenceConditioning,
+            hasReferences: hasReferences, LoRAConfiguration: configuration)
+          loraFixed.maxConcurrency = .limit(4)
+          loraFixed.compile(inputs: inputs)
+          var loraNames = Set<String>()
+          graph.openStore(path, flags: .readOnly) { store in
+            store.read("dit", model: loraFixed) { name, _, format, shape in
+              guard name.contains("_lora_up") || name.contains("_lora_down") else {
+                return .continue(name)
+              }
+              loraNames.insert(name)
+              var weight = Tensor<FloatType>(.CPU, format: format, shape: shape)
+              let value: FloatType = name.contains("_lora_up") ? 0 : 0.01
+              weight.withUnsafeMutableBytes {
+                let pointer = $0.bindMemory(to: FloatType.self)
+                for i in 0..<pointer.count { pointer[i] = value }
+              }
+              return .final(weight)
+            }
+          }
+          let label = "references \(hasReferenceConditioning)/\(hasReferences), rank \(rank)"
+          XCTAssertEqual(loraNames.count, rank == 0 ? 0 : keys.count * 2, label)
+          let outputs = run(loraFixed)
+          XCTAssertEqual(outputs.count, expected.count, label)
+          var largest: Float = 0
+          var difference: Float = 0
+          for (output, reference) in zip(outputs, expected) {
+            XCTAssertEqual(Array(output.shape), Array(reference.shape), label)
+            let count = reference.shape.reduce(1, *)
+            let flatOutput = output.reshaped(.C(count))
+            let flatReference = reference.reshaped(.C(count))
+            for i in 0..<count {
+              XCTAssertTrue(flatOutput[i].isFinite, label)
+              largest = max(largest, abs(flatReference[i]))
+              difference = max(difference, abs(flatOutput[i] - flatReference[i]))
+            }
+          }
+          XCTAssertGreaterThan(largest, 0, label)
+          XCTAssertLessThanOrEqual(difference, 1e-3 * max(1, largest), label)
+        }
+        guard hasReferences else { return }
+        // A reference-projection LoRA with every down row 0.01 and every up row 0.05 at rank 2
+        // adds 0.001 times the token's sum to each of its context columns, and nothing else.
+        let configuration = LoRANetworkConfiguration(
+          rank: 2, scale: 1, highPrecision: false, keys: ["ref_latent_proj-0-0"])
+        let (_, loraFixed) = LoRAIdeogram4Fixed(
+          timesteps: 1, hasReferenceConditioning: true, hasReferences: true,
+          LoRAConfiguration: configuration)
+        loraFixed.maxConcurrency = .limit(4)
+        loraFixed.compile(inputs: inputs)
+        graph.openStore(path, flags: .readOnly) { store in
+          store.read("dit", model: loraFixed) { name, _, format, shape in
+            guard name.contains("_lora_up") || name.contains("_lora_down") else {
+              return .continue(name)
+            }
+            var weight = Tensor<FloatType>(.CPU, format: format, shape: shape)
+            let value: FloatType = name.contains("_lora_up") ? 0.05 : 0.01
+            weight.withUnsafeMutableBytes {
+              let pointer = $0.bindMemory(to: FloatType.self)
+              for i in 0..<pointer.count { pointer[i] = value }
+            }
+            return .final(weight)
+          }
+        }
+        let outputs = run(loraFixed)
+        for (index, (output, reference)) in zip(outputs, expected).enumerated() where index != 0 {
+          let count = reference.shape.reduce(1, *)
+          let flatOutput = output.reshaped(.C(count))
+          let flatReference = reference.reshaped(.C(count))
+          for i in 0..<count {
+            XCTAssertEqual(flatOutput[i], flatReference[i], accuracy: 1e-3, "output \(index)")
+          }
+        }
+        for row in 0..<(textLength + referenceLength) {
+          var tokenSum: Float = 0
+          if row >= textLength {
+            for j in 0..<512 { tokenSum += Float(references[0, row - textLength, j]) }
+          }
+          for column in [0, 1_000, 4_607] {
+            let change = outputs[0][0, row, column] - expected[0][0, row, column]
+            XCTAssertEqual(
+              change, 0.001 * tokenSum, accuracy: 0.01 + 0.01 * abs(expected[0][0, row, column]),
+              "context row \(row), column \(column)")
+          }
+        }
+      }
+    }
+  }
+}

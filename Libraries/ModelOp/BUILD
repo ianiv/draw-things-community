@@ -42,3 +42,19 @@ swift_test(
         "@s4nnc//nnc",
     ],
 )
+
+swift_test(
+    name = "Ideogram4LoRATests",
+    srcs = ["Tests/Ideogram4LoRATests.swift"],
+    tags = [
+        "manual",
+        "requires-gpu",
+    ],
+    deps = [
+        ":ModelOp",
+        "//Libraries/ModelZoo",
+        "//Libraries/SwiftDiffusion",
+        "//Libraries/SwiftDiffusion:Mappings",
+        "@s4nnc//nnc",
+    ],
+)
