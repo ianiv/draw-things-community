@@ -331,9 +331,10 @@ extension LocalImageGenerator {
       rf.sigmaMin = floor
       karrasParameterization = .rf(rf)
     }
-    // The samplers' own linear schedules (trailing, linspace and leading) go below that point as
-    // well (trailing's last step is at 1 / steps), so they're floored there too: their nonzero
-    // sigmas are remapped onto [floor, top] before the shift, as the schedulers' are
+    // The samplers' own linear schedules (trailing, linspace and leading, and the Substep
+    // samplers', which are linspace on flow models) go below that point as well (trailing's last
+    // step is at 1 / steps), so they're floored there too: their nonzero sigmas are remapped onto
+    // [floor, top] before the shift, as the schedulers' are
     // (`ScheduledDiscretization.sigmas(steps:shift:)`). DDIM Trailing and LCM step on the grid
     // itself and don't get here.
     let linearSigmaFloor = version == .minimaxH3Image ? h3Layout.sigmaGrid.dropLast().last : nil
@@ -1340,7 +1341,8 @@ extension LocalImageGenerator {
         tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
         cfgZeroStar: cfgZeroStar, isBF16: isBF16,
         discretization: Denoiser.LinearManualDiscretization(
-          parameterization, objective: objective, manual: manualSubsteps),
+          parameterization, objective: objective, sigmaFloor: linearSigmaFloor,
+          manual: manualSubsteps),
         weightsCache: weightsCache)
     case .dPMPPSDESubstep:
       return DPMPPSDESampler<
@@ -1366,7 +1368,8 @@ extension LocalImageGenerator {
         tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
         cfgZeroStar: cfgZeroStar, isBF16: isBF16,
         discretization: Denoiser.LinearManualDiscretization(
-          parameterization, objective: objective, manual: manualSubsteps),
+          parameterization, objective: objective, sigmaFloor: linearSigmaFloor,
+          manual: manualSubsteps),
         weightsCache: weightsCache)
     }
   }

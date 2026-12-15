@@ -372,7 +372,7 @@ extension Denoiser {
     /// The lowest nonzero sigma a flow model's schedule may reach, before the shift; nil for none.
     /// MiniMax H3 Image never takes input below its sigma grid's last nonzero point, so its
     /// schedules are floored there (`ScheduledDiscretization.floored(_:at:)`), as its Karras and
-    /// scheduler schedules already are (`LocalImageGenerator.sampler(from:)`,
+    /// scheduler schedules are (`LocalImageGenerator.sampler(from:)`,
     /// `ScheduledDiscretization.sigmas(steps:shift:)`). Ignored for DDPM and EDM models.
     private let sigmaFloor: Double?
     public let alphasCumprod: [Double]
@@ -557,11 +557,14 @@ extension Denoiser {
     public var objective: Objective { linearDiscretization.objective }
     public init(
       _ parameterization: Parameterization, objective: Objective,
-      timestepSpacing: LinearDiscretization.TimestepSpacing = .linspace,
+      timestepSpacing: LinearDiscretization.TimestepSpacing = .linspace, sigmaFloor: Double? = nil,
       manual: @escaping (Int) -> [Int]
     ) {
+      // Flow models have no timestep table for `manual` to index, so they run the linear
+      // schedule, floored by `sigmaFloor` (`LinearDiscretization`); the manual table ignores it.
       linearDiscretization = LinearDiscretization(
-        parameterization, objective: objective, timestepSpacing: timestepSpacing)
+        parameterization, objective: objective, timestepSpacing: timestepSpacing,
+        sigmaFloor: sigmaFloor)
       self.manual = manual
     }
     public func timestep(for alphaCumprod: Double) -> Float {

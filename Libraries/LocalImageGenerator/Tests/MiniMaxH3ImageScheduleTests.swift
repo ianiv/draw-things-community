@@ -67,6 +67,7 @@ final class MiniMaxH3ImageScheduleTests: XCTestCase {
     let types: [SamplerType] = [
       .dPMPP2MTrailing, .DPMPP2MAYS, .eulerA, .eulerATrailing, .eulerAAYS, .DDIM, .PLMS,
       .dPMPPSDETrailing, .DPMPPSDEAYS, .uniPC, .uniPCAYS, .uniPCTrailing, .TCD, .tCDTrailing,
+      .eulerASubstep, .dPMPPSDESubstep,
     ]
     for type in types {
       for steps in [4, 8, 20] {
