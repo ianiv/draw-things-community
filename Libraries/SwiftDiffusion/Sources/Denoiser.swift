@@ -369,6 +369,12 @@ extension Denoiser {
     private let timestepSpacing: TimestepSpacing
     private let EDMDiscretization: KarrasDiscretization?
     private let RFParameterization: Parameterization.RF?
+    /// The lowest nonzero sigma a flow model's schedule may reach, before the shift; nil for none.
+    /// MiniMax H3 Image never takes input below its sigma grid's last nonzero point, so its
+    /// schedules are floored there (`ScheduledDiscretization.floored(_:at:)`), as its Karras and
+    /// scheduler schedules already are (`LocalImageGenerator.sampler(from:)`,
+    /// `ScheduledDiscretization.sigmas(steps:shift:)`). Ignored for DDPM and EDM models.
+    private let sigmaFloor: Double?
     public let alphasCumprod: [Double]
     public var objective: Objective {
       if let EDMDiscretization = EDMDiscretization {
@@ -390,6 +396,7 @@ extension Denoiser {
       sigmas = alphasCumprod.map { ((1 - $0) / $0).squareRoot() }
       EDMDiscretization = nil
       RFParameterization = nil
+      sigmaFloor = nil
     }
     init(EDMDiscretization: KarrasDiscretization) {
       self.EDMDiscretization = EDMDiscretization
@@ -399,8 +406,12 @@ extension Denoiser {
       internalObjective = .edm(sigmaData: 0)
       timestepSpacing = .linspace
       RFParameterization = nil
+      sigmaFloor = nil
     }
-    init(objective: Objective, timestepSpacing: TimestepSpacing, rf: Denoiser.Parameterization.RF) {
+    init(
+      objective: Objective, timestepSpacing: TimestepSpacing, rf: Denoiser.Parameterization.RF,
+      sigmaFloor: Double?
+    ) {
       self.internalObjective = objective
       self.timestepSpacing = timestepSpacing
       internalTimesteps = Int(rf.conditionScale.rounded())
@@ -408,10 +419,11 @@ extension Denoiser {
       alphasCumprod = []
       EDMDiscretization = nil
       RFParameterization = rf
+      self.sigmaFloor = sigmaFloor
     }
     public init(
       _ parameterization: Parameterization, objective: Objective,
-      timestepSpacing: TimestepSpacing = .linspace
+      timestepSpacing: TimestepSpacing = .linspace, sigmaFloor: Double? = nil
     ) {
       switch parameterization {
       case .edm(_):
@@ -419,7 +431,8 @@ extension Denoiser {
       case .ddpm(let ddpm):
         self.init(objective: objective, timestepSpacing: timestepSpacing, ddpm: ddpm)
       case .rf(let rf):
-        self.init(objective: objective, timestepSpacing: timestepSpacing, rf: rf)
+        self.init(
+          objective: objective, timestepSpacing: timestepSpacing, rf: rf, sigmaFloor: sigmaFloor)
       }
     }
     public func timestep(for alphaCumprod: Double) -> Float {
@@ -454,7 +467,7 @@ extension Denoiser {
       if let EDMDiscretization = EDMDiscretization {
         return EDMDiscretization.alphasCumprod(steps: steps, shift: shift)
       } else if let RFParameterization = RFParameterization {
-        var fixedStepAlphasCumprod = [Double]()
+        var unshiftedSigmas = [Double]()
         for i in 0..<steps {
           let timestep: Double
           switch timestepSpacing {
@@ -472,7 +485,13 @@ extension Denoiser {
             // This is otherwise called "SGM Uniform".
             timestep = Double(steps - i) / Double(steps) * RFParameterization.conditionScale
           }
-          var sigma = timestep / RFParameterization.conditionScale
+          unshiftedSigmas.append(timestep / RFParameterization.conditionScale)
+        }
+        if let sigmaFloor {
+          unshiftedSigmas = ScheduledDiscretization.floored(unshiftedSigmas, at: sigmaFloor)
+        }
+        var fixedStepAlphasCumprod = [Double]()
+        for var sigma in unshiftedSigmas {
           if shift != 1 {
             sigma = shift * sigma / (1 + (shift - 1) * sigma)
           }

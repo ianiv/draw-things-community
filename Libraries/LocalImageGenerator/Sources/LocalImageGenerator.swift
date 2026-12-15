@@ -320,10 +320,10 @@ extension LocalImageGenerator {
       ? h3Layout.sigmaGrids : [:]
     // Karras spacing (rho 7) down to sigma 0 spends most steps far below the lowest noise MiniMax
     // H3 Image ever takes as input (the last nonzero point of its grid, about 0.23): at 8 steps
-    // five of them sit under 0.04, and the image came out as a web of noise, while DPM++ 2M on the
-    // trailing schedule is clean. So its Karras schedule ends at that point, as Karras schedules
-    // of discrete models end at their lowest trained sigma (`KarrasDiscretization.init`); the
-    // shift then moves the whole schedule, that point included, as it does any flow model's.
+    // five of them sit under 0.04, and the image came out as a web of noise. So its Karras
+    // schedule ends at that point, as Karras schedules of discrete models end at their lowest
+    // trained sigma (`KarrasDiscretization.init`); the shift then moves the whole schedule, that
+    // point included, as it does any flow model's.
     var karrasParameterization = parameterization
     if version == .minimaxH3Image, case .rf(var rf) = parameterization,
       let floor = h3Layout.sigmaGrid.dropLast().last, floor > rf.sigmaMin
@@ -331,6 +331,12 @@ extension LocalImageGenerator {
       rf.sigmaMin = floor
       karrasParameterization = .rf(rf)
     }
+    // The samplers' own linear schedules (trailing, linspace and leading) go below that point as
+    // well (trailing's last step is at 1 / steps), so they're floored there too: their nonzero
+    // sigmas are remapped onto [floor, top] before the shift, as the schedulers' are
+    // (`ScheduledDiscretization.sigmas(steps:shift:)`). DDIM Trailing and LCM step on the grid
+    // itself and don't get here.
+    let linearSigmaFloor = version == .minimaxH3Image ? h3Layout.sigmaGrid.dropLast().last : nil
     if version == .minimaxH3Image && type == .LCM && !h3ImageGrids.isEmpty {
       return LCMSampler<FloatType, UNetWrapper<FloatType>, Denoiser.RFSigmaGridDiscretization>(
         filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
@@ -688,7 +694,8 @@ extension LocalImageGenerator {
           tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
           cfgZeroStar: cfgZeroStar, isBF16: isBF16,
           discretization: Denoiser.LinearDiscretization(
-            parameterization, objective: objective, timestepSpacing: .trailing),
+            parameterization, objective: objective, timestepSpacing: .trailing,
+            sigmaFloor: linearSigmaFloor),
           weightsCache: weightsCache)
       } else if samplingTimesteps.isEmpty {
         return DPMPP2MSampler<
@@ -767,7 +774,8 @@ extension LocalImageGenerator {
         tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
         cfgZeroStar: cfgZeroStar, isBF16: isBF16,
         discretization: Denoiser.LinearDiscretization(
-          parameterization, objective: objective, timestepSpacing: .trailing),
+          parameterization, objective: objective, timestepSpacing: .trailing,
+          sigmaFloor: linearSigmaFloor),
         weightsCache: weightsCache)
     case .eulerA:
       return EulerASampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
@@ -790,7 +798,8 @@ extension LocalImageGenerator {
         conditioning: conditioning,
         tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
         cfgZeroStar: cfgZeroStar, isBF16: isBF16,
-        discretization: Denoiser.LinearDiscretization(parameterization, objective: objective),
+        discretization: Denoiser.LinearDiscretization(
+          parameterization, objective: objective, sigmaFloor: linearSigmaFloor),
         weightsCache: weightsCache)
     case .eulerATrailing:
       return EulerASampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
@@ -814,7 +823,8 @@ extension LocalImageGenerator {
         tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
         cfgZeroStar: cfgZeroStar, isBF16: isBF16,
         discretization: Denoiser.LinearDiscretization(
-          parameterization, objective: objective, timestepSpacing: .trailing),
+          parameterization, objective: objective, timestepSpacing: .trailing,
+          sigmaFloor: linearSigmaFloor),
         weightsCache: weightsCache)
     case .eulerAAYS:
       if samplingTimesteps.isEmpty && samplingSigmas.isEmpty {
@@ -842,7 +852,8 @@ extension LocalImageGenerator {
           tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
           cfgZeroStar: cfgZeroStar, isBF16: isBF16,
           discretization: Denoiser.LinearDiscretization(
-            parameterization, objective: objective, timestepSpacing: .trailing),
+            parameterization, objective: objective, timestepSpacing: .trailing,
+            sigmaFloor: linearSigmaFloor),
           weightsCache: weightsCache)
       } else if samplingTimesteps.isEmpty {
         return EulerASampler<
@@ -921,7 +932,8 @@ extension LocalImageGenerator {
         tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
         cfgZeroStar: cfgZeroStar, isBF16: isBF16,
         discretization: Denoiser.LinearDiscretization(
-          parameterization, objective: objective, timestepSpacing: .leading),
+          parameterization, objective: objective, timestepSpacing: .leading,
+          sigmaFloor: linearSigmaFloor),
         weightsCache: weightsCache)
     case .dDIMTrailing, .heun:
       return DDIMSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
@@ -945,7 +957,8 @@ extension LocalImageGenerator {
         tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
         cfgZeroStar: cfgZeroStar, isBF16: isBF16,
         discretization: Denoiser.LinearDiscretization(
-          parameterization, objective: objective, timestepSpacing: .trailing),
+          parameterization, objective: objective, timestepSpacing: .trailing,
+          sigmaFloor: linearSigmaFloor),
         weightsCache: weightsCache)
     case .PLMS:
       return PLMSSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
@@ -969,7 +982,8 @@ extension LocalImageGenerator {
         tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
         cfgZeroStar: cfgZeroStar, isBF16: isBF16,
         discretization: Denoiser.LinearDiscretization(
-          parameterization, objective: objective, timestepSpacing: .leading),
+          parameterization, objective: objective, timestepSpacing: .leading,
+          sigmaFloor: linearSigmaFloor),
         weightsCache: weightsCache)
     case .dPMPPSDEKarras:
       return DPMPPSDESampler<FloatType, UNetWrapper<FloatType>, Denoiser.KarrasDiscretization>(
@@ -1017,7 +1031,8 @@ extension LocalImageGenerator {
         tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
         cfgZeroStar: cfgZeroStar, isBF16: isBF16,
         discretization: Denoiser.LinearDiscretization(
-          parameterization, objective: objective, timestepSpacing: .trailing),
+          parameterization, objective: objective, timestepSpacing: .trailing,
+          sigmaFloor: linearSigmaFloor),
         weightsCache: weightsCache)
     case .DPMPPSDEAYS:
       if samplingTimesteps.isEmpty && samplingSigmas.isEmpty {
@@ -1045,7 +1060,8 @@ extension LocalImageGenerator {
           tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
           cfgZeroStar: cfgZeroStar, isBF16: isBF16,
           discretization: Denoiser.LinearDiscretization(
-            parameterization, objective: objective, timestepSpacing: .trailing),
+            parameterization, objective: objective, timestepSpacing: .trailing,
+            sigmaFloor: linearSigmaFloor),
           weightsCache: weightsCache)
       } else if samplingTimesteps.isEmpty {
         return DPMPPSDESampler<
@@ -1123,7 +1139,8 @@ extension LocalImageGenerator {
         conditioning: conditioning,
         tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
         cfgZeroStar: cfgZeroStar, isBF16: isBF16,
-        discretization: Denoiser.LinearDiscretization(parameterization, objective: objective),
+        discretization: Denoiser.LinearDiscretization(
+          parameterization, objective: objective, sigmaFloor: linearSigmaFloor),
         weightsCache: weightsCache)
     case .uniPCAYS:
       if samplingTimesteps.isEmpty && samplingSigmas.isEmpty {
@@ -1149,7 +1166,8 @@ extension LocalImageGenerator {
           tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
           cfgZeroStar: cfgZeroStar, isBF16: isBF16,
           discretization: Denoiser.LinearDiscretization(
-            parameterization, objective: objective, timestepSpacing: .trailing),
+            parameterization, objective: objective, timestepSpacing: .trailing,
+            sigmaFloor: linearSigmaFloor),
           weightsCache: weightsCache)
       } else if samplingTimesteps.isEmpty {
         return UniPCSampler<
@@ -1228,7 +1246,8 @@ extension LocalImageGenerator {
         tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
         cfgZeroStar: cfgZeroStar, isBF16: isBF16,
         discretization: Denoiser.LinearDiscretization(
-          parameterization, objective: objective, timestepSpacing: .trailing),
+          parameterization, objective: objective, timestepSpacing: .trailing,
+          sigmaFloor: linearSigmaFloor),
         weightsCache: weightsCache)
     case .LCM:
       return LCMSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
@@ -1249,7 +1268,8 @@ extension LocalImageGenerator {
         canRunLoRASeparately: canRunLoRASeparately, deviceProperties: deviceProperties,
         conditioning: conditioning, tiledDiffusion: tiledDiffusion, teaCache: teaCache,
         causalInference: causalInference, isBF16: isBF16,
-        discretization: Denoiser.LinearDiscretization(parameterization, objective: objective),
+        discretization: Denoiser.LinearDiscretization(
+          parameterization, objective: objective, sigmaFloor: linearSigmaFloor),
         weightsCache: weightsCache)
     case .TCD:
       return TCDSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
@@ -1271,7 +1291,8 @@ extension LocalImageGenerator {
         stochasticSamplingGamma: stochasticSamplingGamma,
         conditioning: conditioning, tiledDiffusion: tiledDiffusion, teaCache: teaCache,
         causalInference: causalInference, isBF16: isBF16,
-        discretization: Denoiser.LinearDiscretization(parameterization, objective: objective),
+        discretization: Denoiser.LinearDiscretization(
+          parameterization, objective: objective, sigmaFloor: linearSigmaFloor),
         weightsCache: weightsCache)
     case .tCDTrailing:
       return TCDSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
@@ -1294,7 +1315,8 @@ extension LocalImageGenerator {
         conditioning: conditioning, tiledDiffusion: tiledDiffusion, teaCache: teaCache,
         causalInference: causalInference, isBF16: isBF16,
         discretization: Denoiser.LinearDiscretization(
-          parameterization, objective: objective, timestepSpacing: .trailing),
+          parameterization, objective: objective, timestepSpacing: .trailing,
+          sigmaFloor: linearSigmaFloor),
         weightsCache: weightsCache)
     case .eulerASubstep:
       return EulerASampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearManualDiscretization>(

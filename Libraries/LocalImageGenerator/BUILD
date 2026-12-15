@@ -96,6 +96,19 @@ swift_test(
 )
 
 swift_test(
+    name = "MiniMaxH3ImageScheduleTests",
+    srcs = ["Tests/MiniMaxH3ImageScheduleTests.swift"],
+    deps = [
+        ":LocalImageGenerator",
+        "//Libraries/DataModels",
+        "//Libraries/SwiftDiffusion",
+        "//Libraries/SwiftDiffusion:SwiftDiffusionWrapper",
+        "//Libraries/WeightsCache",
+        "@s4nnc//nnc",
+    ],
+)
+
+swift_test(
     name = "LongCatAvatarTests",
     srcs = ["Tests/LongCatAvatarTests.swift"],
     deps = [
