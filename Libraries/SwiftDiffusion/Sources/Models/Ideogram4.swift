@@ -15,6 +15,30 @@ func Ideogram4HasUnconditionalDiT(graph: DynamicGraph, filePath: String) -> Bool
   return hasUnconditionalDiT
 }
 
+/// Whether an Ideogram 4.6 file keeps its reference indicator embedding under its own name,
+/// `reference_indicator_embedding`, as `ModelImporter` writes it (beside `indicator_embedding`).
+/// Other 4.6 files keep it under the DiT parameter's name,
+/// `__dit__[t-reference_indicator_embedding-0-0]`; both hold the same [2, 4608] table. Reads
+/// only the tensor's metadata.
+public func Ideogram4StoresReferenceIndicatorByName(_ store: DynamicGraph.Store) -> Bool {
+  return store.read(like: "reference_indicator_embedding") != nil
+}
+
+/// The name `UNetFixedEncoder` reads an `Ideogram4Fixed` weight under, when it isn't the weight's
+/// own `name`: the indicator embeddings `ModelImporter` stores under their own names. nil reads
+/// `name`.
+public func Ideogram4FixedStoreName(_ name: String, storesReferenceIndicatorByName: Bool)
+  -> String?
+{
+  if name.contains("t-indicator_embedding-0-0") {
+    return "indicator_embedding"
+  }
+  if storesReferenceIndicatorByName, name.contains("t-reference_indicator_embedding-0-0") {
+    return "reference_indicator_embedding"
+  }
+  return nil
+}
+
 public func Ideogram4TimeEmbedding<FloatType: TensorNumeric & BinaryFloatingPoint>(
   timestep: Float, dim: Int = 4_608, of dataType: FloatType.Type = FloatType.self
 ) -> Tensor<FloatType> {

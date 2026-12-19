@@ -731,6 +731,7 @@ extension UNetFixedEncoder {
       graph.openStore(
         filePath, flags: .readOnly, externalStore: TensorData.externalStore(filePath: filePath)
       ) { store in
+        let storesReferenceIndicatorByName = Ideogram4StoresReferenceIndicatorByName(store)
         if !lora.isEmpty {
           if shouldRunLoRASeparately {
             let mapping: [Int: Int] = [Int: Int](
@@ -743,11 +744,10 @@ extension UNetFixedEncoder {
                 codec: [.jit, .q6p, .q8p, .i8x, .ezm7, externalData]
               ) {
                 name, dataType, format, shape in
-                if name.contains("t-indicator_embedding-0-0") {
-                  return .continue("indicator_embedding")
-                }
-                if name.contains("t-reference_indicator_embedding-0-0") {
-                  return .continue("reference_indicator_embedding")
+                if let storeName = Ideogram4FixedStoreName(
+                  name, storesReferenceIndicatorByName: storesReferenceIndicatorByName)
+                {
+                  return .continue(storeName)
                 }
                 let result = loader.concatenateLoRA(
                   graph, LoRAMapping: mapping, filesRequireMerge: filesRequireMerge, name: name,
@@ -773,11 +773,10 @@ extension UNetFixedEncoder {
                 codec: [.jit, .q6p, .q8p, .i8x, .ezm7, externalData]
               ) {
                 name, dataType, _, shape in
-                if name.contains("t-indicator_embedding-0-0") {
-                  return .continue("indicator_embedding")
-                }
-                if name.contains("t-reference_indicator_embedding-0-0") {
-                  return .continue("reference_indicator_embedding")
+                if let storeName = Ideogram4FixedStoreName(
+                  name, storesReferenceIndicatorByName: storesReferenceIndicatorByName)
+                {
+                  return .continue(storeName)
                 }
                 return loader.mergeLoRA(
                   graph, name: name, store: store, dataType: dataType, shape: shape,
@@ -790,11 +789,10 @@ extension UNetFixedEncoder {
             "dit", model: unetFixed,
             codec: [.jit, .q6p, .q8p, .i8x, .ezm7, externalData]
           ) { name, _, _, _ in
-            if name.contains("t-indicator_embedding-0-0") {
-              return .continue("indicator_embedding")
-            }
-            if name.contains("t-reference_indicator_embedding-0-0") {
-              return .continue("reference_indicator_embedding")
+            if let storeName = Ideogram4FixedStoreName(
+              name, storesReferenceIndicatorByName: storesReferenceIndicatorByName)
+            {
+              return .continue(storeName)
             }
             return .continue(name)
           }
