@@ -4,9 +4,9 @@ import Foundation
 import NNC
 import XCTest
 
-/// Runs Ideogram 4.6 dev's fixed conditions on the GPU with chosen indicator embeddings and zero
-/// text features and reference tokens, so every context row is a sum of known embedding rows
-/// (modeling_ideogram4_6.py `Ideogram4_6Transformer.forward`).
+/// Runs Ideogram 4.6's fixed conditions on the GPU with chosen indicator embeddings and zero text
+/// features and reference tokens, so every context, image and reference row is a sum of known
+/// embedding rows (modeling_ideogram4_6.py `Ideogram4_6Transformer.forward`).
 final class Ideogram4FixedTests: XCTestCase {
   func testReferenceConditioningSumsBothIndicatorsIntoEveryToken() throws {
     let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(
@@ -32,7 +32,7 @@ final class Ideogram4FixedTests: XCTestCase {
       $0.write("__dit__[t-llm_cond_proj-0-1]", tensor: constant(0))
     }
     let (mapper, fixed) = Ideogram4Fixed(
-      timesteps: 1, hasReferenceConditioning: true, hasReferences: true)
+      timesteps: 1, hasReferenceIndicator: true, referenceLength: referenceLength)
     graph.withNoGrad {
       let text = graph.variable(.GPU(0), .HWC(1, textLength, 13 * 4_096), of: FloatType.self)
       text.full(0)
@@ -43,13 +43,10 @@ final class Ideogram4FixedTests: XCTestCase {
         text,
         graph.variable(Ideogram4IndicatorIDs(textLength: textLength, imageLength: 0).toGPU(0)),
         graph.variable(Ideogram4IndicatorIDs(textLength: 0, imageLength: imageLength).toGPU(0)),
-        graph.variable(Ideogram4IndicatorIDs(textLength: imageLength, imageLength: 0).toGPU(0)),
+        graph.variable(Ideogram4TimeEmbedding(timestep: 0.5, of: FloatType.self).toGPU(0)),
         references,
         graph.variable(
-          Ideogram4IndicatorIDs(textLength: 0, imageLength: referenceLength).toGPU(0)),
-        graph.variable(
           Ideogram4IndicatorIDs(textLength: referenceLength, imageLength: 0).toGPU(0)),
-        graph.variable(Ideogram4TimeEmbedding(timestep: 0.5, of: FloatType.self).toGPU(0)),
       ]
       fixed.compile(inputs: inputs)
       graph.openStore(path, flags: .readOnly) {
@@ -58,24 +55,27 @@ final class Ideogram4FixedTests: XCTestCase {
       let outputs = fixed(inputs: text, Array(inputs[1...])).map {
         $0.as(of: FloatType.self).rawValue.toCPU()
       }
-      XCTAssertEqual(outputs.count, 2 + 34 * 4 + 1)
+      XCTAssertEqual(outputs.count, 2 + 34 * 4 + 1 + 1)
       let context = outputs[0]
-      XCTAssertEqual(Array(context.shape), [1, textLength + referenceLength, 4_608])
+      XCTAssertEqual(Array(context.shape), [1, textLength, 4_608])
+      let referenceTokens = outputs[outputs.count - 1]
+      XCTAssertEqual(Array(referenceTokens.shape), [1, referenceLength, 4_608])
       for column in [0, 1_000, 4_607] {
         for row in 0..<textLength {
           // Text: image indicator 0 + reference indicator 0.
           XCTAssertEqual(Float(context[0, row, column]), 11)
         }
-        for row in textLength..<(textLength + referenceLength) {
+        for row in 0..<referenceLength {
           // Reference: projection bias + image indicator 0 + reference indicator 1.
-          XCTAssertEqual(Float(context[0, row, column]), 121)
+          XCTAssertEqual(Float(referenceTokens[0, row, column]), 121)
         }
       }
       let imageIndicator = outputs[1]
-      XCTAssertEqual(Array(imageIndicator.shape), [imageLength, 4_608])
+      XCTAssertEqual(imageIndicator.shape.reduce(1, *), imageLength * 4_608)
+      let image = imageIndicator.reshaped(.WC(imageLength, 4_608))
       for row in [0, imageLength - 1] {
         // Output image: image indicator 1 + reference indicator 0.
-        XCTAssertEqual(Float(imageIndicator[row, 2_000]), 12)
+        XCTAssertEqual(Float(image[row, 2_000]), 12)
       }
     }
     let mapping = mapper(.generativeModels)
@@ -134,18 +134,18 @@ extension Ideogram4FixedTests {
   /// `LoRAIdeogram4Fixed` with no LoRA layers, and with LoRA layers whose up projections are
   /// zero, gives `Ideogram4Fixed`'s outputs, from the same random weights.
   func testLoRAFixedWithoutLoRAMatchesFixedForIdeogram4_0() throws {
-    try compareLoRAFixed(hasReferenceConditioning: false, hasReferences: false)
+    try compareLoRAFixed(hasReferenceIndicator: false, hasReferences: false)
   }
 
   func testLoRAFixedWithoutLoRAMatchesFixedForIdeogram4_6() throws {
-    try compareLoRAFixed(hasReferenceConditioning: true, hasReferences: false)
+    try compareLoRAFixed(hasReferenceIndicator: true, hasReferences: false)
   }
 
   func testLoRAFixedWithoutLoRAMatchesFixedForIdeogram4_6References() throws {
-    try compareLoRAFixed(hasReferenceConditioning: true, hasReferences: true)
+    try compareLoRAFixed(hasReferenceIndicator: true, hasReferences: true)
   }
 
-  private func compareLoRAFixed(hasReferenceConditioning: Bool, hasReferences: Bool) throws {
+  private func compareLoRAFixed(hasReferenceIndicator: Bool, hasReferences: Bool) throws {
     let textLength = 4
     let imageLength = 16
     let referenceLength = 6
@@ -171,38 +171,31 @@ extension Ideogram4FixedTests {
           graph.variable(text.toGPU(0)),
           graph.variable(Ideogram4IndicatorIDs(textLength: textLength, imageLength: 0).toGPU(0)),
           graph.variable(Ideogram4IndicatorIDs(textLength: 0, imageLength: imageLength).toGPU(0)),
+          graph.variable(Ideogram4TimeEmbedding(timestep: 0.5, of: FloatType.self).toGPU(0)),
         ]
-        if hasReferenceConditioning {
-          inputs.append(
-            graph.variable(
-              Ideogram4IndicatorIDs(textLength: imageLength, imageLength: 0).toGPU(0)))
-        }
         if hasReferences {
           inputs += [
             graph.variable(references.toGPU(0)),
             graph.variable(
-              Ideogram4IndicatorIDs(textLength: 0, imageLength: referenceLength).toGPU(0)),
-            graph.variable(
               Ideogram4IndicatorIDs(textLength: referenceLength, imageLength: 0).toGPU(0)),
           ]
         }
-        inputs.append(
-          graph.variable(Ideogram4TimeEmbedding(timestep: 0.5, of: FloatType.self).toGPU(0)))
+        let fixedReferenceLength = hasReferences ? referenceLength : 0
         func run(_ model: Model) -> [Tensor<Float>] {
           model(inputs: inputs[0], Array(inputs[1...])).map {
             Tensor<Float>(from: $0.as(of: FloatType.self).rawValue.toCPU())
           }
         }
         let (_, fixed) = Ideogram4Fixed(
-          timesteps: 1, hasReferenceConditioning: hasReferenceConditioning,
-          hasReferences: hasReferences)
+          timesteps: 1, hasReferenceIndicator: hasReferenceIndicator,
+          referenceLength: fixedReferenceLength)
         // As UNetFixedEncoder runs it.
         fixed.maxConcurrency = .limit(4)
         fixed.compile(inputs: inputs)
         // The weights are those ccv initializes the model with on its first run.
         let expected = run(fixed)
         graph.openStore(path) { $0.write("dit", model: fixed) }
-        XCTAssertEqual(expected.count, 2 + 34 * 4 + 1)
+        XCTAssertEqual(expected.count, 2 + 34 * 4 + 1 + (hasReferences ? 1 : 0))
         let keys =
           ["ada_ln_0-3-0", "ada_ln_2-33-0", "llm_cond_proj-0-0", "t_embedding_mlp_in-0-0"]
           + (hasReferences ? ["ref_latent_proj-0-0"] : [])
@@ -210,8 +203,8 @@ extension Ideogram4FixedTests {
           let configuration = LoRANetworkConfiguration(
             rank: rank, scale: 1, highPrecision: false, keys: keys)
           let (_, loraFixed) = LoRAIdeogram4Fixed(
-            timesteps: 1, hasReferenceConditioning: hasReferenceConditioning,
-            hasReferences: hasReferences, LoRAConfiguration: configuration)
+            timesteps: 1, hasReferenceIndicator: hasReferenceIndicator,
+            referenceLength: fixedReferenceLength, LoRAConfiguration: configuration)
           loraFixed.maxConcurrency = .limit(4)
           loraFixed.compile(inputs: inputs)
           var loraNames = Set<String>()
@@ -230,7 +223,7 @@ extension Ideogram4FixedTests {
               return .final(weight)
             }
           }
-          let label = "references \(hasReferenceConditioning)/\(hasReferences), rank \(rank)"
+          let label = "references \(hasReferenceIndicator)/\(hasReferences), rank \(rank)"
           XCTAssertEqual(loraNames.count, rank == 0 ? 0 : keys.count * 2, label)
           let outputs = run(loraFixed)
           XCTAssertEqual(outputs.count, expected.count, label)
@@ -252,11 +245,11 @@ extension Ideogram4FixedTests {
         }
         guard hasReferences else { return }
         // A reference-projection LoRA with every down row 0.01 and every up row 0.05 at rank 2
-        // adds 0.001 times the token's sum to each of its context columns, and nothing else.
+        // adds 0.001 times the token's sum to each of its columns, and nothing else.
         let configuration = LoRANetworkConfiguration(
           rank: 2, scale: 1, highPrecision: false, keys: ["ref_latent_proj-0-0"])
         let (_, loraFixed) = LoRAIdeogram4Fixed(
-          timesteps: 1, hasReferenceConditioning: true, hasReferences: true,
+          timesteps: 1, hasReferenceIndicator: true, referenceLength: referenceLength,
           LoRAConfiguration: configuration)
         loraFixed.maxConcurrency = .limit(4)
         loraFixed.compile(inputs: inputs)
@@ -275,7 +268,8 @@ extension Ideogram4FixedTests {
           }
         }
         let outputs = run(loraFixed)
-        for (index, (output, reference)) in zip(outputs, expected).enumerated() where index != 0 {
+        let last = outputs.count - 1
+        for (index, (output, reference)) in zip(outputs, expected).enumerated() where index != last {
           let count = reference.shape.reduce(1, *)
           let flatOutput = output.reshaped(.C(count))
           let flatReference = reference.reshaped(.C(count))
@@ -283,16 +277,15 @@ extension Ideogram4FixedTests {
             XCTAssertEqual(flatOutput[i], flatReference[i], accuracy: 1e-3, "output \(index)")
           }
         }
-        for row in 0..<(textLength + referenceLength) {
+        for row in 0..<referenceLength {
           var tokenSum: Float = 0
-          if row >= textLength {
-            for j in 0..<512 { tokenSum += Float(references[0, row - textLength, j]) }
-          }
+          for j in 0..<512 { tokenSum += Float(references[0, row, j]) }
           for column in [0, 1_000, 4_607] {
-            let change = outputs[0][0, row, column] - expected[0][0, row, column]
+            let change = outputs[last][0, row, column] - expected[last][0, row, column]
             XCTAssertEqual(
-              change, 0.001 * tokenSum, accuracy: 0.01 + 0.01 * abs(expected[0][0, row, column]),
-              "context row \(row), column \(column)")
+              change, 0.001 * tokenSum,
+              accuracy: 0.01 + 0.01 * abs(expected[last][0, row, column]),
+              "reference row \(row), column \(column)")
           }
         }
       }

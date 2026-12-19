@@ -164,7 +164,7 @@ final class Ideogram4LoRATests: XCTestCase {
         to: source,
         layer("diffusion_model.ref_latent_proj", input: 512, output: 4_608)
           + layer("diffusion_model.layers.5.attention.o", input: 4_608, output: 4_608))
-      XCTAssertEqual(try importLoRA(source, into: directory), .ideogram4)
+      XCTAssertEqual(try importLoRA(source, into: directory), .ideogram4_6)
       let tensors = storedTensors(directory.appendingPathComponent("lora.ckpt").path)
       XCTAssertEqual(tensors.keys.filter { $0.hasSuffix("__up__") }.count, 2)
       assertUp(
@@ -315,39 +315,34 @@ final class Ideogram4LoRATests: XCTestCase {
         }), .ernieImage)
   }
 
-  /// Ideogram 4.0 runs `Ideogram4Fixed` without references and 4.6 dev with them; a LoRA imported
+  /// Ideogram 4.0 runs `Ideogram4Fixed` without references and 4.6 with them; a LoRA imported
   /// against the 4.6 graph must name every shared layer as the 4.0 graph does.
   func testFixedNamesAgreeWithAndWithoutReferences() {
     let graph = DynamicGraph()
     let textLength = 4
     let imageLength = 16
     let referenceLength = 6
-    func mapping(_ hasReferenceConditioning: Bool, _ hasReferences: Bool) -> [String: [String]] {
+    func mapping(_ hasReferences: Bool) -> [String: [String]] {
       let (mapper, fixed) = Ideogram4Fixed(
-        timesteps: 1, hasReferenceConditioning: hasReferenceConditioning,
-        hasReferences: hasReferences)
+        timesteps: 1, hasReferenceIndicator: hasReferences,
+        referenceLength: hasReferences ? referenceLength : 0)
       var inputs: [DynamicGraph.AnyTensor] = [
         graph.variable(.CPU, .HWC(1, textLength, 64), of: FloatType.self),
         graph.variable(Ideogram4IndicatorIDs(textLength: textLength, imageLength: 0)),
         graph.variable(Ideogram4IndicatorIDs(textLength: 0, imageLength: imageLength)),
+        graph.variable(Ideogram4TimeEmbedding(timestep: 1, of: FloatType.self)),
       ]
-      if hasReferenceConditioning {
-        inputs.append(
-          graph.variable(Ideogram4IndicatorIDs(textLength: imageLength, imageLength: 0)))
-      }
       if hasReferences {
         inputs += [
           graph.variable(.CPU, .HWC(1, referenceLength, 512), of: FloatType.self),
-          graph.variable(Ideogram4IndicatorIDs(textLength: 0, imageLength: referenceLength)),
           graph.variable(Ideogram4IndicatorIDs(textLength: referenceLength, imageLength: 0)),
         ]
       }
-      inputs.append(graph.variable(Ideogram4TimeEmbedding(timestep: 1, of: FloatType.self)))
       fixed.compile(inputs: inputs)
       return mapper(.generativeModels).mapValues { Array($0) }
     }
-    let base = mapping(false, false)
-    let withReferences = mapping(true, true)
+    let base = mapping(false)
+    let withReferences = mapping(true)
     XCTAssertEqual(base.count, 34 * 2 + 12)
     for (key, value) in base {
       XCTAssertEqual(withReferences[key], value, key)
@@ -355,6 +350,21 @@ final class Ideogram4LoRATests: XCTestCase {
     XCTAssertEqual(
       Set(withReferences.keys).subtracting(base.keys),
       ["ref_latent_proj.weight", "ref_latent_proj.bias", "reference_latent_indicator.weight"])
+  }
+
+  /// A LoRA without `ref_latent_proj` stays Ideogram 4.0 unless told otherwise; forcing 4.6 maps
+  /// it against the 4.6 graph.
+  func testForcedVersionWins() throws {
+    try withImportDirectory { directory in
+      let source = directory.appendingPathComponent("forced.safetensors")
+      try writeSafeTensors(
+        to: source, layer("diffusion_model.layers.5.attention.o", input: 4_608, output: 4_608))
+      let (version, _, _, _) = try LoRAImporter.import(
+        downloadedFile: source.path, name: source.lastPathComponent, filename: "lora.ckpt",
+        scaleFactor: 1, forceVersion: .ideogram4_6, outputDirectory: directory.path,
+        progress: { _ in })
+      XCTAssertEqual(version, .ideogram4_6)
+    }
   }
 
   /// The published Ideogram 4.6 dev LoRA given by `IDEOGRAM_4_6_LORA` (ai-toolkit, 34 blocks of
@@ -365,7 +375,7 @@ final class Ideogram4LoRATests: XCTestCase {
     }
     try withImportDirectory { directory in
       XCTAssertEqual(
-        try importLoRA(URL(fileURLWithPath: path), into: directory), .ideogram4)
+        try importLoRA(URL(fileURLWithPath: path), into: directory), .ideogram4_6)
       var upCount = 0
       var downCount = 0
       DynamicGraph().openStore(

@@ -61,26 +61,15 @@ final class Ideogram4Tests: XCTestCase {
       Double(discretization.timestep(for: native[1])) / 1_000, sigmas[1], accuracy: 1e-6)
   }
 
-  func testReferencePositionIDs() {
-    let positions = Ideogram4ReferencePositionIDs(
-      textLength: 5, referenceGrids: [(height: 2, width: 3), (height: 4, width: 1)])
-    let expected = [
-      (5, 5, 5), (5, 5, 6), (5, 5, 7), (5, 6, 5), (5, 6, 6), (5, 6, 7), (9, 9, 9), (9, 10, 9),
-      (9, 11, 9), (9, 12, 9),
-    ]
-    XCTAssertEqual(positions.count, expected.count)
-    for (p, e) in zip(positions, expected) {
-      XCTAssertEqual(p.t, e.0)
-      XCTAssertEqual(p.h, e.1)
-      XCTAssertEqual(p.w, e.2)
-    }
-  }
-
-  func testRotaryRowsForTextReferencesAndOutput() {
+  /// Rows are the output image, then the references, then the text. Reference k's token at row
+  /// i, column j sits at (T + o_k, T + o_k + i, T + o_k + j) (pipeline_ideogram4_6.py
+  /// `_reference_position_ids`), with o_0 = 0 and o_(k+1) = o_k + 1 + max(height_k, width_k).
+  func testRotaryRowsForOutputReferencesAndText() {
     let grids = [(height: 2, width: 3), (height: 4, width: 1)]
     let rotary = Ideogram4RotaryPositionEmbedding(
-      textLength: 5, gridHeight: 2, gridWidth: 2, referenceGrids: grids, of: Float.self)
-    XCTAssertEqual(rotary.shape[1], 4 + 5 + 10)
+      textLength: 5, gridHeight: 2, gridWidth: 2, referenceSizes: grids, referencePosition: 5,
+      of: Float.self)
+    XCTAssertEqual(rotary.shape[1], 4 + 10 + 5)
     func check(
       _ row: Int, _ k: Int, _ position: Int, file: StaticString = #filePath, line: UInt = #line
     ) {
@@ -95,25 +84,33 @@ final class Ideogram4Tests: XCTestCase {
     check(2, 61, 65_536)
     check(2, 1, 65_537)
     check(2, 2, 65_536)
-    // Text token 3 is at (3, 3, 3).
-    for k in [0, 1, 2, 100] {
-      check(4 + 3, k, 3)
-    }
+    // First reference's token (1, 2) is at (5, 6, 7).
+    check(4 + 5, 0, 5)
+    check(4 + 5, 1, 6)
+    check(4 + 5, 2, 7)
     // Second reference's third token, (9, 11, 9).
-    let row = 4 + 5 + 6 + 2
+    let row = 4 + 6 + 2
     check(row, 0, 9)
     check(row, 1, 11)
     check(row, 2, 9)
     check(row, 58, 11)
     check(row, 59, 9)
     check(row, 60, 9)
-    // Without references the table is the 4.0 one.
+    // Text token 3 is at (3, 3, 3).
+    for k in [0, 1, 2, 100] {
+      check(4 + 10 + 3, k, 3)
+    }
+    // Without references the table is the 4.0 one: the output image, then the text.
     let plain = Ideogram4RotaryPositionEmbedding(
-      textLength: 5, gridHeight: 2, gridWidth: 2, of: Float.self)
+      textLength: 5, gridHeight: 2, gridWidth: 2, referenceSizes: [], referencePosition: 5,
+      of: Float.self)
     XCTAssertEqual(plain.shape[1], 9)
-    for r in 0..<9 {
-      for c in 0..<256 {
+    for c in 0..<256 {
+      for r in 0..<4 {
         XCTAssertEqual(plain[0, r, 0, c], rotary[0, r, 0, c])
+      }
+      for r in 0..<5 {
+        XCTAssertEqual(plain[0, 4 + r, 0, c], rotary[0, 4 + 10 + r, 0, c])
       }
     }
   }
@@ -161,35 +158,67 @@ final class Ideogram4Tests: XCTestCase {
     }
   }
 
-  func testReferenceConditioningProbe() throws {
+  /// A 4.6 file keeps the reference indicator under its own name or the DiT parameter's; both
+  /// load into `Ideogram4Fixed`'s parameter through `Ideogram4FixedStoreName`.
+  func testReferenceIndicatorLoadsUnderEitherName() throws {
     let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(
-      "ideogram4-probe-\(UUID().uuidString)")
+      "ideogram4-indicator-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: directory) }
-    let graph = DynamicGraph()
-    let withReferences = directory.appendingPathComponent("ideogram_4.6.ckpt").path
-    let without = directory.appendingPathComponent("ideogram_4.ckpt").path
-    let tensor = Tensor<Float>([1, 2, 3, 4], .CPU, .WC(2, 2))
-    graph.openStore(withReferences) {
-      $0.write("__dit__[t-input_proj-0-0]", tensor: tensor)
-      $0.write("__dit__[t-ref_latent_proj-0-0]", tensor: tensor)
+    let table = Tensor<Float>((0..<16).map { Float($0) }, .CPU, .WC(2, 8))
+    for storedByName in [true, false] {
+      let path = directory.appendingPathComponent("ideogram_4.6_\(storedByName).ckpt").path
+      let graph = DynamicGraph()
+      graph.openStore(path) {
+        $0.write(
+          storedByName
+            ? "reference_indicator_embedding" : "__dit__[t-reference_indicator_embedding-0-0]",
+          tensor: table)
+      }
+      let indicator = Parameter<Float>(.CPU, .WC(2, 8), name: "reference_indicator_embedding")
+      let input = Input()
+      let model = Model([input], [input + indicator])
+      let zeros = graph.variable(.CPU, .WC(2, 8), of: Float.self)
+      zeros.full(0)
+      model.compile(inputs: zeros)
+      var storesByName: Bool? = nil
+      graph.openStore(path, flags: .readOnly) { store in
+        let byName = Ideogram4StoresReferenceIndicatorByName(store)
+        storesByName = byName
+        store.read("dit", model: model) { name, _, _, _ in
+          if let storeName = Ideogram4FixedStoreName(
+            name, storesReferenceIndicatorByName: byName)
+          {
+            return .continue(storeName)
+          }
+          return .continue(name)
+        }
+      }
+      XCTAssertEqual(storesByName, storedByName)
+      let output = model(inputs: zeros)[0].as(of: Float.self).rawValue
+      for i in 0..<2 {
+        for j in 0..<8 {
+          XCTAssertEqual(output[i, j], Float(i * 8 + j), "stored by name: \(storedByName)")
+        }
+      }
     }
-    graph.openStore(without) {
-      $0.write("__dit__[t-input_proj-0-0]", tensor: tensor)
-    }
-    XCTAssertTrue(Ideogram4HasReferenceConditioning(graph: graph, filePath: withReferences))
-    XCTAssertFalse(Ideogram4HasReferenceConditioning(graph: graph, filePath: without))
-    XCTAssertTrue(Ideogram4HasReferenceConditioning(graph: graph, filePath: withReferences))
-    XCTAssertFalse(
-      Ideogram4HasReferenceConditioning(
-        graph: graph, filePath: directory.appendingPathComponent("missing.ckpt").path))
+    XCTAssertEqual(
+      Ideogram4FixedStoreName(
+        "__dit__[t-indicator_embedding-0-0]", storesReferenceIndicatorByName: false),
+      "indicator_embedding")
+    XCTAssertNil(
+      Ideogram4FixedStoreName("__dit__[t-input_proj-0-0]", storesReferenceIndicatorByName: true))
   }
 
-  func testCfgIsOffForReferenceConditionedIdeogram() {
+  func testCfgIsOffForIdeogram4_6() {
     XCTAssertFalse(
       isCfgEnabled(
-        textGuidanceScale: 4, imageGuidanceScale: 1, startFrameCfg: 1, version: .ideogram4,
+        textGuidanceScale: 4, imageGuidanceScale: 1, startFrameCfg: 1, version: .ideogram4_6,
         modifier: .kontext))
+    XCTAssertFalse(
+      isCfgEnabled(
+        textGuidanceScale: 4, imageGuidanceScale: 1, startFrameCfg: 1, version: .ideogram4_6,
+        modifier: .none))
     XCTAssertTrue(
       isCfgEnabled(
         textGuidanceScale: 4, imageGuidanceScale: 1, startFrameCfg: 1, version: .ideogram4,
