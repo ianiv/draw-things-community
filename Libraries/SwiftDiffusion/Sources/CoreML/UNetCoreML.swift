@@ -362,7 +362,7 @@ extension UNetFromCoreML {
         .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .ltx2,
         .ltx2_3, .seedvr2_3b,
         .seedvr2_7b,
-        .ideogram4,
+        .ideogram4, .ideogram4_6,
         .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
         fatalError()
       }

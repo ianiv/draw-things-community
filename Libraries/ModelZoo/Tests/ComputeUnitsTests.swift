@@ -45,6 +45,7 @@ final class ComputeUnitsTests: XCTestCase {
     .init(version: .cosmos2_5_2b, width: 8, height: 8, frames: 1),
     .init(version: .cosmos2_5_2_9b, width: 8, height: 8, frames: 1),
     .init(version: .ideogram4, width: 8, height: 8, frames: 1),
+    .init(version: .ideogram4_6, width: 8, height: 8, frames: 1),
     .init(version: .krea2, width: 8, height: 8, frames: 1),
     .init(version: .ltx2, width: 8, height: 8, frames: 121),
     .init(version: .ltx2_3, width: 8, height: 8, frames: 121),
@@ -156,7 +157,7 @@ final class ComputeUnitsTests: XCTestCase {
       return 1.176470588 * 0.8
     case .cosmos2_5_2_9b:
       return 1.176470588 * 0.8 * 40.0 / 28.0
-    case .ideogram4:
+    case .ideogram4, .ideogram4_6:
       return 2.588235294
     case .krea2:
       return 2.588235294
@@ -196,7 +197,7 @@ final class ComputeUnitsTests: XCTestCase {
       .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .cosmos2_5_2b,
       .cosmos2_5_2_9b, .hiDreamI1,
       .hiDreamO1,
-      .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
+      .seedvr2_3b, .seedvr2_7b, .ideogram4, .ideogram4_6, .krea2:
       batchSize = max(1, Int(configuration.batchSize)) * cfgChannels
       numFrames = 1
     case .svdI2v:
@@ -264,7 +265,7 @@ final class ComputeUnitsTests: XCTestCase {
       return 256
     case .qwenImage, .qwenImage2_1, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2,
       .mossImage,
-      .ideogram4:
+      .ideogram4, .ideogram4_6:
       return 512
     case .krea2:
       return 256

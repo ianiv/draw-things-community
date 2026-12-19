@@ -535,7 +535,7 @@ extension ModelPreloader {
     // SeedVR2 needs checkpoint-provided text embeddings and rotary side inputs, so the generic
     // SD-style preloader cannot synthesize a representative graph yet.
     if modelVersion == .hiDreamO1 || modelVersion == .seedvr2_3b || modelVersion == .seedvr2_7b
-      || modelVersion == .ideogram4 || modelVersion == .krea2
+      || modelVersion == .ideogram4 || modelVersion == .ideogram4_6 || modelVersion == .krea2
       || modelVersion == .minimaxH3 || modelVersion == .minimaxH3Image
     {
       return
@@ -553,7 +553,7 @@ extension ModelPreloader {
       .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage, .ernieImage, .flux2,
       .flux2_9b, .flux2_4b,
       .flux3_5b, .fibo2, .mossImage,
-      .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5,
+      .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .ideogram4_6, .krea2, .longcatVideoAvatar1_5,
       .minimaxH3, .minimaxH3Image:
       fatalError()
     }
@@ -787,7 +787,7 @@ extension ModelPreloader {
           .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage,
           .ernieImage, .flux2,
           .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
-          .ideogram4,
+          .ideogram4, .ideogram4_6,
           .krea2,
           .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
           fatalError()
@@ -833,7 +833,7 @@ extension ModelPreloader {
                     .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage,
                     .ltx2, .ltx2_3,
                     .seedvr2_3b,
-                    .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+                    .seedvr2_7b, .ideogram4, .ideogram4_6, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
                     fatalError()
                   }
                   return loader.mergeLoRA(
@@ -881,7 +881,7 @@ extension ModelPreloader {
                   .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2,
                   .ltx2_3,
                   .seedvr2_3b,
-                  .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+                  .seedvr2_7b, .ideogram4, .ideogram4_6, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
                   fatalError()
                 }
                 return .continue(name)
@@ -1190,7 +1190,7 @@ extension ModelPreloader {
             .wan22_5b, .zImage, .ernieImage,
             .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b,
             .seedvr2_7b,
-            .ideogram4,
+            .ideogram4, .ideogram4_6,
             .krea2, .longcatVideoAvatar1_5:
             return DeviceCapability.isLowPerformance
           case .minimaxH3, .minimaxH3Image:
@@ -1450,7 +1450,7 @@ extension ModelPreloader {
       .wan21_1_3b, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b,
       .zImage, .ernieImage,
       .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
-      .ideogram4,
+      .ideogram4, .ideogram4_6,
       .krea2,
       .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
       let unet: UNetWrapper<FloatType>? = {

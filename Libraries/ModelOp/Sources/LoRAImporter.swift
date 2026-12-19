@@ -285,13 +285,15 @@ public enum LoRAImporter {
         time: 16, textLength: 1024, audioFrames: 121, timesteps: 1, channels: (4096, 2048),
         layers: 48, contextProjection: false, textCrossAttentionAdaLN: true, KV: false,
         usesFlashAttention: .scale1)
-    case .ideogram4:
+    case .ideogram4, .ideogram4_6:
+      // Built as Ideogram 4.6 with a reference image for both versions, so `ref_latent_proj` and
+      // `reference_latent_indicator` map too; 4.0 shares every other name.
+      let referenceLength = 16 * 16
       (unetMapper, unet) = Ideogram4(
-        batchSize: 1, height: 64, width: 64, textLength: 128, usesFlashAttention: .scale1)
-      // Compiled as Ideogram 4.6 dev with references, so `ref_latent_proj` maps too; 4.0 shares
-      // every other name.
+        batchSize: 1, height: 64, width: 64, textLength: 128, referenceLength: referenceLength,
+        usesFlashAttention: .scale1)
       (unetFixedMapper, unetFixed) = Ideogram4Fixed(
-        timesteps: 1, hasReferenceConditioning: true, hasReferences: true)
+        timesteps: 1, hasReferenceIndicator: true, referenceLength: referenceLength)
     case .krea2:
       (unetMapper, unet) = Krea2(
         batchSize: 1, height: 64, width: 64, textLength: 128, usesFlashAttention: .scale1)
@@ -396,7 +398,7 @@ public enum LoRAImporter {
       case .ltx2_3:
         inputDim = 128
         conditionalLength = 6144
-      case .ideogram4:
+      case .ideogram4, .ideogram4_6:
         inputDim = 32
         conditionalLength = 4096
       case .krea2:
@@ -725,23 +727,22 @@ public enum LoRAImporter {
           textAudioAggregateEmbed.bias.name
         ]
         otherMappings.append(("text_feature_extractor", textFeatureExtractorMapping))
-      case .ideogram4:
+      case .ideogram4, .ideogram4_6:
         isCfgEnabled = false
         isGuidanceEmbedEnabled = false
         let textLength = 128
         let imageLength = 32 * 32
-        let referenceLength = 16 * 16
-        // The inputs UNetFixedEncoder gives Ideogram4Fixed for a 4.6 dev run with references.
-        crossattn = [
-          graph.variable(.CPU, .HWC(1, textLength, 13 * 4_096), of: FloatType.self),
-          graph.variable(Ideogram4IndicatorIDs(textLength: textLength, imageLength: 0)),
-          graph.variable(Ideogram4IndicatorIDs(textLength: 0, imageLength: imageLength)),
-          graph.variable(Ideogram4IndicatorIDs(textLength: imageLength, imageLength: 0)),
-          graph.variable(.CPU, .HWC(1, referenceLength, 512), of: FloatType.self),
-          graph.variable(Ideogram4IndicatorIDs(textLength: 0, imageLength: referenceLength)),
-          graph.variable(Ideogram4IndicatorIDs(textLength: referenceLength, imageLength: 0)),
-          graph.variable(Ideogram4TimeEmbedding(timestep: 1, of: FloatType.self)),
+        let referenceInputs: [DynamicGraph.AnyTensor] = [
+          graph.variable(.CPU, .HWC(1, 16 * 16, 512), of: FloatType.self),
+          graph.variable(Ideogram4IndicatorIDs(textLength: 16 * 16, imageLength: 0)),
         ]
+        crossattn =
+          [
+            graph.variable(.CPU, .HWC(1, textLength, 13 * 4_096), of: FloatType.self),
+            graph.variable(Ideogram4IndicatorIDs(textLength: textLength, imageLength: 0)),
+            graph.variable(Ideogram4IndicatorIDs(textLength: 0, imageLength: imageLength)),
+            graph.variable(Ideogram4TimeEmbedding(timestep: 1, of: FloatType.self)),
+          ] + referenceInputs
         tEmb = nil
       case .krea2:
         isCfgEnabled = false
@@ -819,7 +820,8 @@ public enum LoRAImporter {
         .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage2_1, .qwenImage,
         .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .ltx2,
         .ltx2_3,
-        .cosmos2_5_2b, .cosmos2_5_2_9b, .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
+        .cosmos2_5_2b, .cosmos2_5_2_9b, .ideogram4, .ideogram4_6, .krea2, .minimaxH3,
+        .minimaxH3Image:
         vectors = []
       case .kandinsky21, .v1, .v2, .seedvr2_3b, .seedvr2_7b:
         fatalError()
@@ -1109,9 +1111,10 @@ public enum LoRAImporter {
           ).map {
             graph.variable(.CPU, format: .NHWC, shape: $0, of: FloatType.self)
           }
-      case .ideogram4:
+      case .ideogram4, .ideogram4_6:
         let textLength = 128
         let imageLength = 32 * 32
+        let referenceSizes: [(height: Int, width: Int)] = [(height: 16, width: 16)]
         cArr =
           [
             graph.variable(.CPU, .HWC(1, textLength, 4_608), of: FloatType.self),
@@ -1119,10 +1122,15 @@ public enum LoRAImporter {
             graph.variable(
               Tensor<FloatType>(
                 from: Ideogram4RotaryPositionEmbedding(
-                  textLength: textLength, gridHeight: 32, gridWidth: 32, of: FloatType.self))),
+                  textLength: textLength, gridHeight: 32, gridWidth: 32,
+                  referenceSizes: referenceSizes, referencePosition: textLength,
+                  of: FloatType.self))),
           ]
           + (0..<(34 * 4 + 1)).map { _ in
             graph.variable(.CPU, .HWC(1, 1, 4_608), of: FloatType.self)
+          }
+          + referenceSizes.map {
+            graph.variable(.CPU, .HWC(1, $0.height * $0.width, 4_608), of: FloatType.self)
           }
       case .krea2:
         let textLength = 128
@@ -1877,7 +1885,7 @@ public enum LoRAImporter {
     case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage:
       textModelMapping1 = [:]
       textModelMapping2 = [:]
-    case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
+    case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .ideogram4_6, .krea2, .minimaxH3, .minimaxH3Image:
       textModelMapping1 = [:]
       textModelMapping2 = [:]
     case .auraflow:
@@ -2266,7 +2274,7 @@ public enum LoRAImporter {
             didImportTIEmbedding = true
           }
         }
-      case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
+      case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .ideogram4_6, .krea2:
         if let tensorDescGemma3 = stateDict["gemma3"] {
           try archive.with(tensorDescGemma3) {
             let tensor = Tensor<FloatType>(from: $0)
@@ -2322,7 +2330,7 @@ public enum LoRAImporter {
         .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .ltx2, .ltx2_3,
         .seedvr2_3b,
         .seedvr2_7b,
-        .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
+        .ideogram4, .ideogram4_6, .krea2, .minimaxH3, .minimaxH3Image:
         modelPrefix = "dit"
         modelPrefixFixed = "dit"
       }

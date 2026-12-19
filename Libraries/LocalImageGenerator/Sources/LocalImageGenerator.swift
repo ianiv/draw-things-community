@@ -136,15 +136,14 @@ public struct LocalImageGenerator: ImageGenerator {
 }
 
 extension LocalImageGenerator {
-  /// Whether a run steps on Ideogram 4.6 dev's own sampler, `V4_6_TURBO_12` (sampler_configs.py):
-  /// a 4.6 file (`Ideogram4HasReferenceConditioning`) with DDIM Trailing and no scheduler of the
-  /// user's own. That schedule already follows the output's pixel count, so resolution-dependent
-  /// shift is skipped exactly when this holds.
+  /// Whether a run steps on Ideogram 4.6's own sampler, `V4_6_TURBO_12` (sampler_configs.py):
+  /// Ideogram 4.6 with DDIM Trailing and no scheduler of the user's own. That schedule already
+  /// follows the output's pixel count, so resolution-dependent shift is skipped exactly when this
+  /// holds.
   public static func usesIdeogram4_6Schedule(
-    version: ModelVersion, sampler: SamplerType, scheduler: Denoiser.Scheduler, filePath: String
+    version: ModelVersion, sampler: SamplerType, scheduler: Denoiser.Scheduler
   ) -> Bool {
-    version == .ideogram4 && sampler == .dDIMTrailing && scheduler == .samplerDefault
-      && Ideogram4HasReferenceConditioning(graph: DynamicGraph(), filePath: filePath)
+    version == .ideogram4_6 && sampler == .dDIMTrailing && scheduler == .samplerDefault
   }
 
   public static func sampler<FloatType: TensorNumeric & BinaryFloatingPoint>(
@@ -270,7 +269,8 @@ extension LocalImageGenerator {
       .fibo2,
       .mossImage,
       .cosmos2_5_2b, .cosmos2_5_2_9b,
-      .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5,
+      .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .ideogram4_6, .krea2,
+      .longcatVideoAvatar1_5,
       .minimaxH3, .minimaxH3Image:
       samplingTimesteps = []
       samplingSigmas = []
@@ -388,12 +388,11 @@ extension LocalImageGenerator {
           stretchesFinestGrid: !h3ImageGrids.isEmpty),
         weightsCache: weightsCache)
     }
-    // Ideogram 4.6 dev's own sampler: Euler steps on a logit-normal schedule whose mean follows
+    // Ideogram 4.6's own sampler: Euler steps on a logit-normal schedule whose mean follows
     // the output's pixel count. DDIM Trailing is Euler on flow models, so it runs as that; other
     // samplers and schedulers keep their own schedules.
     if let imagePixels, imagePixels > 0,
-      usesIdeogram4_6Schedule(
-        version: version, sampler: type, scheduler: scheduler, filePath: filePath)
+      usesIdeogram4_6Schedule(version: version, sampler: type, scheduler: scheduler)
     {
       return DDIMSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LogitNormalDiscretization>(
         filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
@@ -1726,8 +1725,7 @@ extension LocalImageGenerator {
       modelVersion, isConsistencyModel: ModelZoo.isConsistencyModelForModel(file)),
       configuration.resolutionDependentShift,
       !LocalImageGenerator.usesIdeogram4_6Schedule(
-        version: modelVersion, sampler: configuration.sampler, scheduler: scheduler,
-        filePath: ModelZoo.filePathForModelDownloaded(file))
+        version: modelVersion, sampler: configuration.sampler, scheduler: scheduler)
     {
       let tiledWidth =
         configuration.tiledDiffusion
@@ -2441,14 +2439,12 @@ extension LocalImageGenerator {
         potentials: potentials, startLength: 0, endLength: 0, maxLength: paddedTextEncodingLength,
         paddingLength: paddedTextEncodingLength)
       return result
-    case .ideogram4:
-      // Ideogram 4.6 dev opens no assistant turn when the prompt comes with reference images
+    case .ideogram4, .ideogram4_6:
+      // Ideogram 4.6 opens no assistant turn when the prompt comes with reference images
       // (pipeline_ideogram4_6.py `_build_inputs`, `add_generation_prompt=not images`).
-      let assistant = ideogram4References > 0 ? "" : "<|im_start|>assistant\n"
-      let promptWithTemplate =
-        "<|im_start|>user\n\(text)<|im_end|>\n\(assistant)"
-      let negativePromptWithTemplate =
-        "<|im_start|>user\n\(negativeText)<|im_end|>\n\(assistant)"
+      let suffix = ideogram4References > 0 ? "" : "<|im_start|>assistant\n"
+      let promptWithTemplate = "<|im_start|>user\n\(text)<|im_end|>\n" + suffix
+      let negativePromptWithTemplate = "<|im_start|>user\n\(negativeText)<|im_end|>\n" + suffix
       return tokenize(
         graph: graph, tokenizer: tokenizerQwen3, text: promptWithTemplate,
         negativeText: negativePromptWithTemplate,
@@ -2705,6 +2701,47 @@ extension LocalImageGenerator {
       }
       return result
     }
+  }
+
+  private func postprocessImage(
+    _ decoded: DynamicGraph.Tensor<FloatType>, configuration: GenerationConfiguration,
+    snapbackReference: DynamicGraph.Tensor<FloatType>?,
+    colorCalibrationReference: Tensor<FloatType>?,
+    colorCalibrationMask: Tensor<UInt8>?, isTransparentDecoder: Bool,
+    signposts: Set<ImageGeneratorSignpost>,
+    feedback: (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?) -> Bool
+  ) -> (Tensor<FloatType>, Int)? {
+    var image = decoded
+    if let snapbackReference {
+      // The canvas tensor is already at generation resolution. With no further GPU passes,
+      // composite last so calibration cannot change the restored pixels.
+      let reference = snapbackReference.rawValue.toCPU()
+      let needsGPU = signposts.contains(.faceRestored) || signposts.contains(.imageUpscaled)
+      var edit = decoded.rawValue.toCPU()
+      if !needsGPU {
+        edit = applyColorCalibrationIfEnabled(
+          to: edit, reference: colorCalibrationReference,
+          mask: colorCalibrationMask, configuration: configuration,
+          isTransparentDecoder: isTransparentDecoder)
+      }
+      let restored = Snapback.apply(
+        to: edit, reference: reference, pixelDifference: configuration.snapbackPixelDifference,
+        blur: configuration.snapbackBlur, feather: configuration.snapbackFeather,
+        shadeMatch: configuration.snapbackShadeMatch)
+      guard needsGPU else { return (restored, 1) }
+      image = decoded.graph.variable(restored).toGPU(0)
+    }
+    image = faceRestoreImage(image, configuration: configuration)
+    if signposts.contains(.faceRestored) {
+      guard feedback(.faceRestored, signposts, nil) else { return nil }
+    }
+    let result = upscaleImageAndToCPU(
+      image, configuration: configuration, colorCalibrationReference: colorCalibrationReference,
+      colorCalibrationMask: colorCalibrationMask, isTransparentDecoder: isTransparentDecoder)
+    if signposts.contains(.imageUpscaled) {
+      let _ = feedback(.imageUpscaled, signposts, nil)
+    }
+    return result
   }
 
   private func upscaleImageAndToCPU(
@@ -4056,7 +4093,7 @@ extension LocalImageGenerator {
       case .ltx2, .ltx2_3:
         fatalError()
       case .auraflow, .flux1, .kandinsky21, .pixart, .hunyuanVideo, .seedvr2_3b, .seedvr2_7b,
-        .ideogram4, .minimaxH3, .minimaxH3Image:
+        .ideogram4, .ideogram4_6, .minimaxH3, .minimaxH3Image:
         break
       }
     }
@@ -4106,16 +4143,13 @@ extension LocalImageGenerator {
     return (c, extraProjection)
   }
 
-  /// How many reference images an Ideogram 4.6 dev run sends: the canvas and every moodboard
-  /// image with a weight above zero, as `encodeImageCond` encodes them. 0 for any other model.
+  /// How many reference images an Ideogram 4.6 run sends: the canvas and every moodboard image
+  /// with a weight above zero, as `encodeImageCond` encodes them. 0 for any other model.
   private func ideogram4References<FloatType: TensorNumeric & BinaryFloatingPoint>(
-    version: ModelVersion, modifier: SamplerModifier, file: String, canvas: Bool,
+    version: ModelVersion, modifier: SamplerModifier, canvas: Bool,
     shuffles: [(Tensor<FloatType>, Float)]
   ) -> Int {
-    guard version == .ideogram4, modifier == .kontext,
-      Ideogram4HasReferenceConditioning(
-        graph: DynamicGraph(), filePath: ModelZoo.filePathForModelDownloaded(file))
-    else { return 0 }
+    guard version == .ideogram4_6, modifier == .kontext else { return 0 }
     return (canvas ? 1 : 0) + shuffles.filter { $0.1 > 0 }.count
   }
 
@@ -4170,7 +4204,8 @@ extension LocalImageGenerator {
         fatalError()
       case .ltx2, .ltx2_3:
         fatalError()
-      case .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .ideogram4, .krea2:
+      case .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .ideogram4, .ideogram4_6,
+        .krea2:
         fatalError()
       case .hunyuanVideo:
         fatalError()
@@ -4186,7 +4221,7 @@ extension LocalImageGenerator {
         .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3,
         .seedvr2_3b,
         .seedvr2_7b,
-        .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+        .ideogram4, .ideogram4_6, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
         return (nil, [])
       case .flux1:
         guard
@@ -4212,10 +4247,10 @@ extension LocalImageGenerator {
         .ssd1b, .svdI2v, .wurstchenStageB, .wurstchenStageC, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
         .hiDreamI1, .hiDreamO1, .wan22_5b, .zImage, .ernieImage, .cosmos2_5_2b,
         .cosmos2_5_2_9b, .seedvr2_3b,
-        .seedvr2_7b, .krea2, .minimaxH3:
+        .seedvr2_7b, .ideogram4, .krea2, .minimaxH3:
         return (nil, [])
-      case .ideogram4:
-        // Ideogram 4.6 dev: every picture (the canvas first, then the moodboard) is a reference.
+      case .ideogram4_6:
+        // Ideogram 4.6: every picture (the canvas first, then the moodboard) is a reference.
         // Each is encoded at `Ideogram4ReferenceSize` (the app resizes them there with bicubic
         // first, as the reference pipeline does; anything else is resized here, bilinear), and
         // its mean latent scaled like the model's own latents
@@ -4451,7 +4486,7 @@ extension LocalImageGenerator {
         .cosmos2_5_2b, .cosmos2_5_2_9b, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2,
         .mossImage, .seedvr2_3b,
         .seedvr2_7b,
-        .ideogram4, .krea2,
+        .ideogram4, .ideogram4_6, .krea2,
         .minimaxH3, .minimaxH3Image:
         return x
       case .ltx2, .ltx2_3, .longcatVideoAvatar1_5:
@@ -4474,7 +4509,7 @@ extension LocalImageGenerator {
       .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage, .ernieImage, .flux2,
       .flux2_9b, .flux2_4b,
       .flux3_5b, .fibo2, .mossImage,
-      .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
+      .seedvr2_3b, .seedvr2_7b, .ideogram4, .ideogram4_6, .krea2, .minimaxH3, .minimaxH3Image:
       return false
     case .svdI2v:
       return true
@@ -4492,7 +4527,7 @@ extension LocalImageGenerator {
       .ssd1b, .svdI2v, .wurstchenStageB, .wurstchenStageC, .hunyuanVideo, .flux1, .hiDreamI1,
       .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b,
       .zImage, .ernieImage, .flux2,
-      .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .seedvr2_3b, .seedvr2_7b, .ideogram4,
+      .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .seedvr2_3b, .seedvr2_7b, .ideogram4, .ideogram4_6,
       .krea2,
       .minimaxH3Image:
       return (1, image, nil)
@@ -4599,7 +4634,7 @@ extension LocalImageGenerator {
       .sdxlRefiner, .ssd1b,
       .svdI2v, .v1, .v2, .wurstchenStageB, .wurstchenStageC, .zImage, .ernieImage, .flux2,
       .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
-      .ideogram4, .krea2,
+      .ideogram4, .ideogram4_6, .krea2,
       .minimaxH3, .minimaxH3Image:
       return (batchSize, 0)
     }
@@ -4660,7 +4695,7 @@ extension LocalImageGenerator {
       fatalError()
     case .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .krea2:
       fatalError()
-    case .zImage, .ernieImage, .ideogram4:
+    case .zImage, .ernieImage, .ideogram4, .ideogram4_6:
       fatalError()
     case .flux1:
       let shape = encodedImage.shape
@@ -4695,6 +4730,7 @@ extension LocalImageGenerator {
     text: String, negativeText: String, configuration: GenerationConfiguration,
     denoiserParameterization: Denoiser.Parameterization, sampling: Sampling,
     audio: AudioConditioningContext? = nil,
+    snapback: Bool = false,
     colorCalibrationReference: Tensor<FloatType>? = nil,
     colorCalibrationMask: Tensor<UInt8>? = nil, references: MiniMaxH3ReferencePlan? = nil,
     cancellation: (@escaping () -> Void) -> Void,
@@ -5140,7 +5176,7 @@ extension LocalImageGenerator {
             ? Int(configuration.hiresFixStartHeight) : Int(configuration.startHeight))
           * 8
         firstPassAudioHeight = 0
-      case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ideogram4:
+      case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ideogram4, .ideogram4_6:
         firstPassChannels = 32
         firstPassScaleFactor = 8
         firstPassStartWidth =
@@ -5279,7 +5315,7 @@ extension LocalImageGenerator {
       audios: audio == nil ? 0 : 1, videoFrames: referenceClipSamples,
       references: referenceOrder, clipSamples: clipSamples,
       ideogram4References: ideogram4References(
-        version: modelVersion, modifier: modifier, file: file, canvas: image != nil,
+        version: modelVersion, modifier: modifier, canvas: image != nil,
         shuffles: shuffles)
     )
     return graph.withNoGrad {
@@ -5524,7 +5560,7 @@ extension LocalImageGenerator {
         .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .ernieImage, .flux2,
         .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image,
         .mossImage,
-        .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
+        .seedvr2_3b, .seedvr2_7b, .ideogram4, .ideogram4_6, .krea2:
         break
       }
       if modifier == .inpainting || modifier == .editing || modifier == .double {
@@ -5911,7 +5947,7 @@ extension LocalImageGenerator {
       } else {
         latentsUpscaler = nil
       }
-      var firstStageResult: (DynamicGraph.Tensor<FloatType>, DynamicGraph.Tensor<Float>?)
+      let firstStageResult: (DynamicGraph.Tensor<FloatType>, DynamicGraph.Tensor<Float>?)
       if modelVersion == .wurstchenStageC {
         firstStageResult = (x, nil)
       } else if latentsUpscaler != nil {
@@ -5933,18 +5969,15 @@ extension LocalImageGenerator {
       guard feedback(.imageDecoded, signposts, nil) else { return (nil, nil, 1) }
       // We go through second image sampling with Wurstchen.
       guard hiresFixEnabled || modelVersion == .wurstchenStageC else {
-        firstStageResult.0 = faceRestoreImage(firstStageResult.0, configuration: configuration)
-        if signposts.contains(.faceRestored) {
-          guard feedback(.faceRestored, signposts, nil) else { return (nil, nil, 1) }
-        }
-        let (result, scaleFactor) = upscaleImageAndToCPU(
-          firstStageResult.0, configuration: configuration,
-          colorCalibrationReference: colorCalibrationReference,
-          colorCalibrationMask: colorCalibrationMask,
-          isTransparentDecoder: alternativeDecoderVersion == .transparent)
-        if signposts.contains(.imageUpscaled) {
-          let _ = feedback(.imageUpscaled, signposts, nil)
-        }
+        guard
+          let (result, scaleFactor) = postprocessImage(
+            firstStageResult.0, configuration: configuration,
+            snapbackReference: snapback ? image : nil,
+            colorCalibrationReference: colorCalibrationReference,
+            colorCalibrationMask: colorCalibrationMask,
+            isTransparentDecoder: alternativeDecoderVersion == .transparent, signposts: signposts,
+            feedback: feedback)
+        else { return (nil, nil, 1) }
         var batchSize = batchSize.0
         if ImageGeneratorUtils.isVideoModel(modelVersion) {
           batchSize = Int(configuration.numFrames)
@@ -6185,7 +6218,7 @@ extension LocalImageGenerator {
           channels = 16
         case .hiDreamO1:
           channels = 3 * 32 * 32
-        case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ideogram4:
+        case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ideogram4, .ideogram4_6:
           channels = 32
         case .wan22_5b:
           channels = 48
@@ -6333,7 +6366,7 @@ extension LocalImageGenerator {
           DynamicGraph.flags.remove(.disableMFAAppleNeuralEngineAndGpu)
         }
       }
-      var secondPassResult = modelPreloader.consumeFirstStageDecode(
+      let secondPassResult = modelPreloader.consumeFirstStageDecode(
         firstStage.decode(
           x, batchSize: (batchSize.0 - batchSize.1, 0),
           decoder: modelPreloader.retrieveFirstStageDecoder(
@@ -6342,18 +6375,15 @@ extension LocalImageGenerator {
       )
       guard !isNaN(secondPassResult.0.rawValue.toCPU()) else { return (nil, nil, 1) }
       guard feedback(.secondPassImageDecoded, signposts, nil) else { return (nil, nil, 1) }
-      secondPassResult.0 = faceRestoreImage(secondPassResult.0, configuration: configuration)
-      if signposts.contains(.faceRestored) {
-        guard feedback(.faceRestored, signposts, nil) else { return (nil, nil, 1) }
-      }
-      let (result, scaleFactor) = upscaleImageAndToCPU(
-        secondPassResult.0, configuration: configuration,
-        colorCalibrationReference: colorCalibrationReference,
-        colorCalibrationMask: colorCalibrationMask,
-        isTransparentDecoder: alternativeDecoderVersion == .transparent)
-      if signposts.contains(.imageUpscaled) {
-        let _ = feedback(.imageUpscaled, signposts, nil)
-      }
+      guard
+        let (result, scaleFactor) = postprocessImage(
+          secondPassResult.0, configuration: configuration,
+          snapbackReference: snapback ? image : nil,
+          colorCalibrationReference: colorCalibrationReference,
+          colorCalibrationMask: colorCalibrationMask,
+          isTransparentDecoder: alternativeDecoderVersion == .transparent, signposts: signposts,
+          feedback: feedback)
+      else { return (nil, nil, 1) }
       let audio = secondPassResult.1?.rawValue.toCPU()
       if ImageGeneratorUtils.isVideoModel(modelVersion) {
         batchSize.0 = Int(configuration.numFrames)
@@ -6686,6 +6716,10 @@ extension LocalImageGenerator {
       imagePixels: Int(configuration.startWidth) * 64 * Int(configuration.startHeight) * 64,
       of: FloatType.self)
     let initTimestep = sampler.timestep(for: strength, sampling: sampling)
+    // Full-strength edits start from noise and share the text sampler. Only this entry point
+    // opts in, so a prompt-only generation or a fully painted mask never restores the canvas.
+    let snapback =
+      configuration.snapback && ImageGeneratorUtils.isEditModel(modelVersion, modifier: modifier)
     guard
       initTimestep.startStep > 0 || modelVersion == .svdI2v || modelVersion == .seedvr2_3b
         || modelVersion == .seedvr2_7b
@@ -6695,7 +6729,7 @@ extension LocalImageGenerator {
         depth: depth, hints: hints, custom: custom, shuffles: shuffles, poses: poses,
         text: text, negativeText: negativeText, configuration: configuration,
         denoiserParameterization: denoiserParameterization, sampling: sampling,
-        colorCalibrationReference: colorCalibrationReference,
+        snapback: snapback, colorCalibrationReference: colorCalibrationReference,
         colorCalibrationMask: colorCalibrationMask, references: references,
         cancellation: cancellation, feedback: feedback)
     }
@@ -6759,7 +6793,7 @@ extension LocalImageGenerator {
         startWidth = image.shape[2] / 8 / imageScaleFactor
         startHeight = image.shape[1] / 8 / imageScaleFactor
         audioHeight = 0
-      case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ideogram4:
+      case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ideogram4, .ideogram4_6:
         channels = 32
         startScaleFactor = 8
         startWidth = image.shape[2] / 8 / imageScaleFactor
@@ -6844,7 +6878,7 @@ extension LocalImageGenerator {
       t5: configuration.separateT5 ? (configuration.t5Text ?? "") : nil,
       images: 1 + shuffles.count,
       ideogram4References: ideogram4References(
-        version: modelVersion, modifier: modifier, file: file, canvas: true, shuffles: shuffles)
+        version: modelVersion, modifier: modifier, canvas: true, shuffles: shuffles)
     )
     var signposts = Set<ImageGeneratorSignpost>([
       .textEncoded, .imageEncoded, .sampling(sampling.steps - initTimestep.roundedDownStartStep),
@@ -6993,7 +7027,7 @@ extension LocalImageGenerator {
         .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .ernieImage, .flux2,
         .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image,
         .mossImage,
-        .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
+        .seedvr2_3b, .seedvr2_7b, .ideogram4, .ideogram4_6, .krea2:
         break
       }
       let imageSize: Int
@@ -7350,7 +7384,7 @@ extension LocalImageGenerator {
           DynamicGraph.flags.remove(.disableMFAAppleNeuralEngineAndGpu)
         }
       }
-      var firstStageResult = modelPreloader.consumeFirstStageDecode(
+      let firstStageResult = modelPreloader.consumeFirstStageDecode(
         firstStage.decode(
           x, batchSize: (batchSize.0 - batchSize.1, 0),
           decoder: modelPreloader.retrieveFirstStageDecoder(
@@ -7363,18 +7397,15 @@ extension LocalImageGenerator {
       } else {
         guard feedback(.imageDecoded, signposts, nil) else { return (nil, nil, 1) }
       }
-      firstStageResult.0 = faceRestoreImage(firstStageResult.0, configuration: configuration)
-      if signposts.contains(.faceRestored) {
-        guard feedback(.faceRestored, signposts, nil) else { return (nil, nil, 1) }
-      }
-      let (result, scaleFactor) = upscaleImageAndToCPU(
-        firstStageResult.0, configuration: configuration,
-        colorCalibrationReference: colorCalibrationReference,
-        colorCalibrationMask: colorCalibrationMask,
-        isTransparentDecoder: alternativeDecoderVersion == .transparent)
-      if signposts.contains(.imageUpscaled) {
-        let _ = feedback(.imageUpscaled, signposts, nil)
-      }
+      guard
+        let (result, scaleFactor) = postprocessImage(
+          firstStageResult.0, configuration: configuration,
+          snapbackReference: snapback ? image : nil,
+          colorCalibrationReference: colorCalibrationReference,
+          colorCalibrationMask: colorCalibrationMask,
+          isTransparentDecoder: alternativeDecoderVersion == .transparent, signposts: signposts,
+          feedback: feedback)
+      else { return (nil, nil, 1) }
       if ImageGeneratorUtils.isVideoModel(modelVersion) {
         batchSize.0 = Int(configuration.numFrames)
       }
@@ -8179,7 +8210,7 @@ extension LocalImageGenerator {
         startWidth = image.shape[2] / 8 / imageScaleFactor
         startHeight = image.shape[1] / 8 / imageScaleFactor
         audioHeight = 0
-      case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ideogram4:
+      case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ideogram4, .ideogram4_6:
         channels = 32
         startScaleFactor = 8
         startWidth = image.shape[2] / 8 / imageScaleFactor
@@ -8366,7 +8397,7 @@ extension LocalImageGenerator {
       t5: configuration.separateT5 ? (configuration.t5Text ?? "") : nil,
       images: 1 + shuffles.count,
       ideogram4References: ideogram4References(
-        version: modelVersion, modifier: modifier, file: file, canvas: true, shuffles: shuffles)
+        version: modelVersion, modifier: modifier, canvas: true, shuffles: shuffles)
     )
     signposts.formUnion([
       .textEncoded, .imageEncoded, .sampling(sampling.steps - initTimestep.roundedDownStartStep),
@@ -8494,7 +8525,7 @@ extension LocalImageGenerator {
         .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .ernieImage, .flux2,
         .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image,
         .mossImage,
-        .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
+        .seedvr2_3b, .seedvr2_7b, .ideogram4, .ideogram4_6, .krea2:
         break
       }
       let imageSize: Int
@@ -9156,7 +9187,7 @@ extension LocalImageGenerator {
         startWidth = image.shape[2] / 8 / imageScaleFactor
         startHeight = image.shape[1] / 8 / imageScaleFactor
         audioHeight = 0
-      case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ideogram4:
+      case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ideogram4, .ideogram4_6:
         channels = 32
         startScaleFactor = 8
         startWidth = image.shape[2] / 8 / imageScaleFactor
@@ -9343,7 +9374,7 @@ extension LocalImageGenerator {
       t5: configuration.separateT5 ? (configuration.t5Text ?? "") : nil,
       images: 1 + shuffles.count,
       ideogram4References: ideogram4References(
-        version: modelVersion, modifier: modifier, file: file, canvas: true, shuffles: shuffles)
+        version: modelVersion, modifier: modifier, canvas: true, shuffles: shuffles)
     )
     signposts.formUnion([
       .textEncoded, .imageEncoded, .sampling(sampling.steps), .imageDecoded,
@@ -9470,7 +9501,7 @@ extension LocalImageGenerator {
         .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .ernieImage, .flux2,
         .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image,
         .mossImage,
-        .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
+        .seedvr2_3b, .seedvr2_7b, .ideogram4, .ideogram4_6, .krea2:
         break
       }
       let imageSize: Int

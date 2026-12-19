@@ -12,14 +12,14 @@ let package = Package(
   ],
   dependencies: [
     .package(
-      url: "https://github.com/ianiv/ccv.git", revision: "a38f67536db4df15b1e0f03f5737df142b769005"
+      url: "https://github.com/ianiv/ccv.git", revision: "41d9168e15df12f4d47153a21f7a96a245547648"
     ),
     .package(
       url: "https://github.com/ianiv/s4nnc.git",
-      revision: "0e4bcb5d6e6af5183c7ec43a792cca6835b8e16c"),
+      revision: "ac62b87dbc66c206f37686ee59547508d37c9986"),
     .package(
       url: "https://github.com/liuliu/dflat.git",
-      revision: "73925e51e4f44add842177a229f9990cb13711ff"),
+      revision: "ebaa395e885fa150432967164b8b92815fdf9717"),
     .package(
       url: "https://github.com/liuliu/swift-fickling.git",
       revision: "5c982bf479c4cdf8c7f72002cd79ec88b553ab34"),
@@ -956,11 +956,12 @@ if FileManager.default.fileExists(atPath: localCodePath) {
         "ProvisioningFiles",
         "Resources",
         "Sources/Features",
+        "Sources/Models/context_cache.fbs",
         "StaticInlineNode",
         "StaticInlinePython",
         "SupportingFiles",
       ],
-      sources: ["Sources"],
+      sources: ["Sources", "PreGeneratedSPM"],
       swiftSettings: [.define("LOCALCODE_CATALYST_ASAN")]
     ),
   ]
