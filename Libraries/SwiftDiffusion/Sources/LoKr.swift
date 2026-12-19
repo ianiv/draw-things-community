@@ -259,7 +259,7 @@ extension LoRALoader {
           from: (weight * graph.variable(Tensor<Float>(from: tensor))).rawValue)
       }
     } else {
-      result = Tensor<FloatType>(bfloat16SafeFrom: tensor)
+      result = Tensor<FloatType>(from: tensor)
     }
     return .final(result.reshaped(format: result.format, shape: shape))
   }
