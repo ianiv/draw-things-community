@@ -413,8 +413,8 @@ public func isCfgEnabled(
     // MiniMax H3 Image is CFG-distilled: it runs one positive branch per step.
     return false
   }
-  guard version != .ideogram4 || modifier != .kontext else {
-    // Ideogram 4.6 dev runs CFG-free, one transformer pass per step (pipeline_ideogram4_6.py).
+  guard version != .ideogram4_6 else {
+    // Ideogram 4.6 runs CFG-free, one transformer pass per step (pipeline_ideogram4_6.py).
     return false
   }
   guard version != .longcatVideoAvatar1_5 else {

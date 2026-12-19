@@ -1664,7 +1664,10 @@ public enum LoRAImporter {
         }
       }
       if isIdeogram4 {
-        return forceVersionOr(.ideogram4)
+        let hasReferenceProjection = stateDict.keys.contains {
+          $0.replacingOccurrences(of: ".", with: "_").contains("ref_latent_proj")
+        }
+        return forceVersionOr(hasReferenceProjection ? .ideogram4_6 : .ideogram4)
       }
       let isQwenImage2_1 = stateDict.contains { key, descriptor in
         descriptor.shape.last == 4096 && key.hasSuffix(".lora_down.weight")
