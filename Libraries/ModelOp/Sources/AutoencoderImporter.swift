@@ -64,7 +64,10 @@ public final class AutoencoderImporter {
       (.klF8(latentChannels: 16), [.sd3, .sd3Large, .flux1, .hiDreamI1, .zImage]),
       (
         .klF8(latentChannels: 32),
-        [.ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ideogram4]
+        [
+          .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ideogram4,
+          .ideogram4_6,
+        ]
       ),
       (
         .wan2_1,

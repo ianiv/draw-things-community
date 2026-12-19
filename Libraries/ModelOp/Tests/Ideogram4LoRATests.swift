@@ -352,6 +352,15 @@ final class Ideogram4LoRATests: XCTestCase {
       ["ref_latent_proj.weight", "ref_latent_proj.bias", "reference_latent_indicator.weight"])
   }
 
+  /// Both versions decode with FLUX.2's 32-channel KL-f8 VAE, so a VAE converts for either.
+  func testBothVersionsShareTheFlux2VAEArchitecture() {
+    XCTAssertEqual(
+      AutoencoderImporter.Architecture(version: .ideogram4_6), .klF8(latentChannels: 32))
+    XCTAssertEqual(
+      AutoencoderImporter.Architecture(version: .ideogram4),
+      AutoencoderImporter.Architecture(version: .flux2))
+  }
+
   /// A LoRA without `ref_latent_proj` stays Ideogram 4.0 unless told otherwise; forcing 4.6 maps
   /// it against the 4.6 graph.
   func testForcedVersionWins() throws {
