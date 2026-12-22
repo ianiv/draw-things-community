@@ -101,12 +101,24 @@ public final class WeightsCache {
     return (size: item.size, weights: item.weights)
   }
 
-  /// Evicts other models until one of `size` bytes fits beside the rest, unless `file` is cached
+  /// What a run takes beside its model's weights: MiniMax H3 Image at 4,096 pixels up to 7 GiB, for
+  /// its text encoder and for sampling.
+  public static let runMemory: UInt64 = 8 * 1_024 * 1_024 * 1_024
+
+  /// Evicts other models until one of `size` bytes fits beside the rest within the limit, and in
+  /// `availableMemory` together with `runMemory`: the limit is about weights only, so a cache that
+  /// keeps to it can still push a large picture's run into swap. Does nothing if `file` is cached
   /// already or fits in no cache of this limit. Call it before loading a model: what the model
   /// needs is otherwise only taken from the others when it is cached itself, after its run.
-  public func makeRoom(for file: String, size: UInt64) {
+  public func makeRoom(for file: String, size: UInt64, availableMemory: UInt64) {
     guard map[file] == nil, size <= maxTotalCacheSize else { return }
     evict(for: size)
+    var availableMemory = availableMemory
+    while availableMemory < size + Self.runMemory, let item = heap.popMin() {
+      map[item.file] = nil
+      currentTotalSize -= item.size
+      availableMemory += item.size
+    }
   }
 
   private func updateTimestamp(for file: String) {

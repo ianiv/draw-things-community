@@ -5251,7 +5251,8 @@ extension LocalImageGenerator {
     if !externalOnDemand {
       let filePath = ModelZoo.filePathForModelDownloaded(file)
       weightsCache.makeRoom(
-        for: filePath + sampler.suffix, size: TensorData.fileSize(for: filePath))
+        for: filePath + sampler.suffix, size: TensorData.fileSize(for: filePath),
+        availableMemory: DeviceCapability.availableMemory)
     }
     if externalOnDemand
       || externalOnDemandPartially(
@@ -6836,7 +6837,8 @@ extension LocalImageGenerator {
     if !externalOnDemand {
       let filePath = ModelZoo.filePathForModelDownloaded(file)
       weightsCache.makeRoom(
-        for: filePath + sampler.suffix, size: TensorData.fileSize(for: filePath))
+        for: filePath + sampler.suffix, size: TensorData.fileSize(for: filePath),
+        availableMemory: DeviceCapability.availableMemory)
     }
     if externalOnDemand
       || externalOnDemandPartially(
@@ -8360,7 +8362,8 @@ extension LocalImageGenerator {
     if !externalOnDemand {
       let filePath = ModelZoo.filePathForModelDownloaded(file)
       weightsCache.makeRoom(
-        for: filePath + sampler.suffix, size: TensorData.fileSize(for: filePath))
+        for: filePath + sampler.suffix, size: TensorData.fileSize(for: filePath),
+        availableMemory: DeviceCapability.availableMemory)
     }
     if externalOnDemand
       || externalOnDemandPartially(
@@ -9342,7 +9345,8 @@ extension LocalImageGenerator {
     if !externalOnDemand {
       let filePath = ModelZoo.filePathForModelDownloaded(file)
       weightsCache.makeRoom(
-        for: filePath + sampler.suffix, size: TensorData.fileSize(for: filePath))
+        for: filePath + sampler.suffix, size: TensorData.fileSize(for: filePath),
+        availableMemory: DeviceCapability.availableMemory)
     }
     if externalOnDemand
       || externalOnDemandPartially(
