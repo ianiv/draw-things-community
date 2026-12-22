@@ -180,6 +180,8 @@ public func MiniMaxH3RotaryEmbedding(
   return rotary
 }
 
+/// With a `scaleFactor`, the output is the attention's divided by it, which keeps V and the output
+/// projection in FP16 range; the caller multiplies it back in FP32.
 private func H3Attention(
   prefix: (String, String), hiddenSize: Int, sequenceLength: Int, isRoPEEnabled: Bool,
   scaleFactor: Int,
@@ -248,12 +250,7 @@ private func H3Attention(
   }
   let attended = attentionOutput.reshaped([1, sequenceLength, 7_168])
   let out = projection("o", rank: ranks.o, count: hiddenSize)
-  let projected: Model.IO
-  if scaleFactor > 1 {
-    projected = Float(scaleFactor) * out(attended).to(.Float32)
-  } else {
-    projected = out(attended).to(.Float32)
-  }
+  let projected = out(attended).to(.Float32)
   let mapper: ModelWeightMapper = { format in
     var mapping = ModelWeightMapping()
     func rotated(_ names: [String], _ indices: Set<Int>) -> ModelWeightElement {
@@ -309,6 +306,7 @@ private func H3Attention(
   return (mapper, Model([x], [projected]))
 }
 
+/// With a `scaleFactor`, the output is the feed forward's divided by it.
 private func H3SwiGLU(
   prefix: (String, String), hiddenSize: Int, scaleFactor: Int? = nil, startIndex: Int = 0,
   ranks: MiniMaxH3Layout.Ranks = .dense, startIndices: [String: Int] = [:],
@@ -448,9 +446,10 @@ private func H3TransformerBlock(
   spans.removeAll { $0.range.isEmpty }
   let norm1 = RMSNorm(epsilon: 1e-5, axis: [2], name: "norm1")
   norm1.startIndex = startIndex
+  let attentionScaleFactor = 8
   let (attentionMapper, attention) = H3Attention(
     prefix: ("\(prefix.0).attn", "\(prefix.1).attn"), hiddenSize: hiddenSize,
-    sequenceLength: sequenceLength, isRoPEEnabled: true, scaleFactor: 8,
+    sequenceLength: sequenceLength, isRoPEEnabled: true, scaleFactor: attentionScaleFactor,
     usesFlashAttention: usesFlashAttention, startIndex: startIndex,
     usesSolAttention: usesSolAttention, ranks: ranks, startIndices: startIndices)
   let normed1 = norm1(x).to(.Float16)
@@ -468,7 +467,9 @@ private func H3TransformerBlock(
   let attentionInput = Concat(axis: 1)(attentionInputs)
   let attentionOutput = attention(attentionInput, rot)
   let gatedAttention = spans.map { span in
-    return modulations[2 * modulationCount + span.modality].to(.Float32)
+    return
+      (Float(attentionScaleFactor)
+      * modulations[2 * modulationCount + span.modality].to(.Float32))
       .* attentionOutput.reshaped(
         [1, span.range.count, hiddenSize], offset: [0, span.range.lowerBound, 0],
         strides: [sequenceLength * hiddenSize, hiddenSize, 1]
@@ -497,18 +498,14 @@ private func H3TransformerBlock(
   let feedForwardInput = Concat(axis: 1)(feedForwardInputs)
   let rawFeedForwardOutput = feedForward(feedForwardInput)
   let gatedFeedForward = spans.map { span in
-    return modulations[5 * modulationCount + span.modality].to(.Float32)
+    let gate = modulations[5 * modulationCount + span.modality].to(.Float32)
+    return (scaleFactor.map { Float($0) * gate } ?? gate)
       .* rawFeedForwardOutput.reshaped(
         [1, span.range.count, hiddenSize], offset: [0, span.range.lowerBound, 0],
         strides: [sequenceLength * hiddenSize, hiddenSize, 1]
       )
   }
-  let feedForwardOutput = Concat(axis: 1)(gatedFeedForward)
-  if let scaleFactor {
-    out = out + Float(scaleFactor) * feedForwardOutput
-  } else {
-    out = out + feedForwardOutput
-  }
+  out = out + Concat(axis: 1)(gatedFeedForward)
   let mapper: ModelWeightMapper = { format in
     var mapping = attentionMapper(format)
     mapping.merge(feedForwardMapper(format)) { v, _ in v }
@@ -971,7 +968,7 @@ public func MiniMaxH3(
   for position in startLayer..<(startLayer + layers) {
     // `position` counts kept blocks; `layer` is the block's index in the uncompressed model.
     let layer = layout.layers[position]
-    // Keep FFN outliers in FP16 range; the residual branch restores the factor in FP32.
+    // Keep FFN outliers in FP16 range; the gate restores the factor in FP32.
     let scaleFactor: Int
     switch layer {
     case 0, 4, 11, 31, 32:
@@ -1109,6 +1106,7 @@ public func MiniMaxH3(
   return (mapper, Model(inputs, outputs + residualOutputs))
 }
 
+/// Its output is divided by `scaleFactor`, as `H3Attention`'s is.
 private func LoRAH3Attention(
   prefix: (String, String), hiddenSize: Int, layerIndex: Int,
   configuration: LoRANetworkConfiguration, sequenceLength: Int,
@@ -1203,12 +1201,7 @@ private func LoRAH3Attention(
   {
     outProjected = outProjected + delta
   }
-  let projected: Model.IO
-  if scaleFactor > 1 {
-    projected = Float(scaleFactor) * outProjected.to(.Float32)
-  } else {
-    projected = outProjected.to(.Float32)
-  }
+  let projected = outProjected.to(.Float32)
   let mapper: ModelWeightMapper = { format in
     var mapping = ModelWeightMapping()
     switch format {
@@ -1369,10 +1362,11 @@ private func LoRAH3TransformerBlock(
   spans.removeAll { $0.range.isEmpty }
   let norm1 = RMSNorm(epsilon: 1e-5, axis: [2], name: "norm1")
   norm1.startIndex = startIndex
+  let attentionScaleFactor = 8
   let (attentionMapper, attention) = LoRAH3Attention(
     prefix: ("\(prefix.0).attn", "\(prefix.1).attn"), hiddenSize: hiddenSize,
     layerIndex: layerIndex, configuration: configuration,
-    sequenceLength: sequenceLength, isRoPEEnabled: true, scaleFactor: 8,
+    sequenceLength: sequenceLength, isRoPEEnabled: true, scaleFactor: attentionScaleFactor,
     usesFlashAttention: usesFlashAttention, startIndex: startIndex,
     usesSolAttention: usesSolAttention)
   let normed1 = norm1(x).to(.Float16)
@@ -1390,7 +1384,9 @@ private func LoRAH3TransformerBlock(
   let attentionInput = Concat(axis: 1)(attentionInputs)
   let attentionOutput = attention(attentionInput, rot)
   let gatedAttention = spans.map { span in
-    return modulations[2 * modulationCount + span.modality].to(.Float32)
+    return
+      (Float(attentionScaleFactor)
+      * modulations[2 * modulationCount + span.modality].to(.Float32))
       .* attentionOutput.reshaped(
         [1, span.range.count, hiddenSize], offset: [0, span.range.lowerBound, 0],
         strides: [sequenceLength * hiddenSize, hiddenSize, 1]
@@ -1420,18 +1416,14 @@ private func LoRAH3TransformerBlock(
   let feedForwardInput = Concat(axis: 1)(feedForwardInputs)
   let rawFeedForwardOutput = feedForward(feedForwardInput)
   let gatedFeedForward = spans.map { span in
-    return modulations[5 * modulationCount + span.modality].to(.Float32)
+    let gate = modulations[5 * modulationCount + span.modality].to(.Float32)
+    return (scaleFactor.map { Float($0) * gate } ?? gate)
       .* rawFeedForwardOutput.reshaped(
         [1, span.range.count, hiddenSize], offset: [0, span.range.lowerBound, 0],
         strides: [sequenceLength * hiddenSize, hiddenSize, 1]
       )
   }
-  let feedForwardOutput = Concat(axis: 1)(gatedFeedForward)
-  if let scaleFactor {
-    out = out + Float(scaleFactor) * feedForwardOutput
-  } else {
-    out = out + feedForwardOutput
-  }
+  out = out + Concat(axis: 1)(gatedFeedForward)
   let mapper: ModelWeightMapper = { format in
     var mapping = attentionMapper(format)
     mapping.merge(feedForwardMapper(format)) { v, _ in v }
@@ -1902,7 +1894,7 @@ public func LoRAMiniMaxH3(
   }
   let embedded = out
   for layerIndex in startLayer..<(startLayer + layers) {
-    // Keep FFN outliers in FP16 range; the residual branch restores the factor in FP32.
+    // Keep FFN outliers in FP16 range; the gate restores the factor in FP32.
     let scaleFactor: Int
     switch layerIndex {
     case 0, 4, 11, 31, 32:
