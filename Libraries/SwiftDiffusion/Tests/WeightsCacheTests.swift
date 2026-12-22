@@ -67,4 +67,60 @@ final class WeightsCacheTests: XCTestCase {
     XCTAssertEqual(cache["other"]?.size, byteCount)
     XCTAssertEqual(cache.totalSize, byteCount)
   }
+
+  /// The store decodes a weight of another data type than the model's into memory even when it is
+  /// asked to read it on demand. The larger share decides whether such a mix is cached.
+  func testMixOfStreamedAndResidentWeightsIsJudgedByItsLargerShare() throws {
+    guard DeviceKind.GPUs.count > 0 else { throw XCTSkip("Metal GPU required") }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let graph = DynamicGraph()
+    // 2 MiB and 4 MiB of Float32 weights.
+    let sizes: [String: UInt64] = ["small": 2 << 20, "large": 4 << 20]
+    func model() -> Model {
+      let x = Input()
+      let small = Dense(count: 512, noBias: true, name: "small")(x)
+      return Model([x], [Dense(count: 2_048, noBias: true, name: "large")(small)])
+    }
+    for resident in ["small", "large"] {
+      let path = directory.appendingPathComponent("\(resident).ckpt").path
+      try graph.withNoGrad {
+        let input = graph.variable(.GPU(0), .NC(1, 1_024), of: Float.self)
+        input.full(1)
+        let saved = model()
+        saved.compile(inputs: input)
+        _ = saved(inputs: input)[0].as(of: Float.self).toCPU()
+        try graph.openStore(path) { store in
+          store.write("model", model: saved)
+          let key = try XCTUnwrap(store.keys.first { $0.contains(resident) })
+          let weight = Tensor<Float>(try XCTUnwrap(store.read(key)))
+          store.write(key, tensor: Tensor<Float16>(from: weight))
+        }.get()
+        TensorData.makeExternalData(for: path, graph: graph)
+
+        let streamed = model()
+        streamed.compile(inputs: input)
+        graph.openStore(
+          path, flags: .readOnly, externalStore: TensorData.externalStore(filePath: path)
+        ) {
+          $0.read("model", model: streamed, codec: [.jit, .externalOnDemand])
+        }
+        _ = streamed(inputs: input)[0].as(of: Float.self).toCPU()
+        let cache = WeightsCache(maxTotalCacheSize: 1 << 30, memorySubsystem: .UMA)
+        cache.attach(path, from: streamed.parameters)
+        XCTAssertEqual(cache[path]?.size, resident == "large" ? sizes[resident] : nil, resident)
+      }
+    }
+  }
+
+  func testRemovingEverythingFreesTheWholeLimit() {
+    let cache = WeightsCache(maxTotalCacheSize: 100, memorySubsystem: .UMA)
+    cache["first"] = (size: 60, weights: [])
+    cache.removeAll()
+    XCTAssertEqual(cache.totalSize, 0)
+    cache["second"] = (size: 60, weights: [])
+    cache["third"] = (size: 40, weights: [])
+    XCTAssertEqual(cache.count, 2)
+  }
 }

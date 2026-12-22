@@ -110,6 +110,7 @@ public final class WeightsCache {
   public func removeAll() {
     map.removeAll()
     heap = Heap()
+    currentTotalSize = 0
     textEncoderOutput = nil
     loRAHandover = nil
   }
@@ -233,10 +234,12 @@ extension WeightsCache {
   /// there, while a discrete GPU would have to copy them out. Pass one only when the next model
   /// built can take them: until then they stay resident outside the cache's size limit.
   ///
-  /// Weights read on demand (`isOnDemand`) hold no memory, so a model streamed that way is not
-  /// cached: there is nothing to keep, and at its nominal size it would evict models that are in
-  /// memory. A model that streams only some of its layers (a partly offloaded denoiser) passes
-  /// `keepsPartlyOnDemand`, which caches it at the size of the weights it does hold.
+  /// Weights read on demand (`isOnDemand`) hold no memory, so a model counts at the size of its
+  /// other weights, and one that streams more than half of its bytes is not cached: there is little
+  /// to keep, and at its nominal size it would evict models that are in memory. The share decides
+  /// because the store decodes compressed weights (ezm7, fpzip) and those of another data type into
+  /// memory even when it is asked to read them on demand. A denoiser that streams some of its layers
+  /// (partial offload) passes `keepsPartlyOnDemand`, which caches it whatever the share.
   public func attach(
     _ file: String, from parameters: @autoclosure () -> Model.Parameters, loRAKey: String? = nil,
     keepsPartlyOnDemand: Bool = false
@@ -248,7 +251,7 @@ extension WeightsCache {
       var size = parameters.size  // Make sure we grab size prior to detach.
       var weights = [(key: String, value: AnyTensor)]()
       var lora = [(key: String, value: AnyTensor)]()
-      var isPartlyOnDemand = false
+      var onDemandSize: UInt64 = 0
       for keyValue in parameters.detach(.GPU(0)) {
         if Self.isLoRAParameter(keyValue.key) {
           size = UInt64(max(Int(size) - keyValue.value.size, 0))
@@ -256,12 +259,12 @@ extension WeightsCache {
         } else {
           if Self.isOnDemand(keyValue.value) {
             size = UInt64(max(Int(size) - keyValue.value.size, 0))
-            isPartlyOnDemand = true
+            onDemandSize += UInt64(keyValue.value.size)
           }
           weights.append(keyValue)
         }
       }
-      if !isPartlyOnDemand || keepsPartlyOnDemand {
+      if keepsPartlyOnDemand || onDemandSize <= size {
         self[file] = (size: size, weights: weights)
       }
       if let loRAKey = loRAKey {

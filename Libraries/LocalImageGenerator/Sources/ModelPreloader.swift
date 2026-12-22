@@ -1125,6 +1125,9 @@ extension ModelPreloader {
     guard externalStore != self.externalStore else { return }
     self.externalStore = externalStore
     removeAllCache()
+    // Cached weights keep the way they were read, in memory or on demand, and are used again without
+    // asking the setting.
+    weightsCache.removeAll()
     if mode == .preload || mode == .coreml || mode == .unet {
       activeSentinel += 1
       delayedPreloadIfPossible(activeSentinel: activeSentinel, countdown: 4)
