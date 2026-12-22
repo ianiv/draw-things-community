@@ -45,7 +45,7 @@ final class MiniMaxH3Tests: XCTestCase {
             }
           }
           let cache = WeightsCache(maxTotalCacheSize: 1 << 30, memorySubsystem: .UMA)
-          cache.attach(path, from: loaded.parameters)
+          cache.attach(path, from: loaded.parameters, keepsPartlyOnDemand: true)
           XCTAssertEqual(
             cache[path].map { containsWeightsReadOnDemand($0.weights) }, expected, "\(streamed)")
         }
