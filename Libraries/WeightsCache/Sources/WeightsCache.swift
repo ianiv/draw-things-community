@@ -1,6 +1,10 @@
 import Collections
 import NNC
 
+#if canImport(Metal)
+  import Metal
+#endif
+
 public final class WeightsCache {
   public enum MemorySubsystem {
     case dGPU
@@ -209,13 +213,33 @@ extension WeightsCache {
     return names.subtracting(weights.map(\.key))
   }
 
+  /// Whether a GPU weight is mapped from its file only while an operation reads it (the store codec
+  /// `.externalOnDemand`). ccv's Metal backend then holds the file range in place of a buffer
+  /// (`MTLFileBackedBuffer` in ccv_nnc_mps.m).
+  static func isOnDemand(_ tensor: AnyTensor) -> Bool {
+    #if canImport(Metal)
+      guard case .GPU = tensor.kind, let data = tensor.cTensor.pointee.data.ptr else {
+        return false
+      }
+      return !(Unmanaged<AnyObject>.fromOpaque(data).takeUnretainedValue() is MTLBuffer)
+    #else
+      return false
+    #endif
+  }
+
   /// Caches the model's weights under `file`, without its LoRA parameters, which are freed. With a
   /// `loRAKey` (`LoRAConfiguration.weightsCacheKey`) on a unified memory device, they are handed
   /// over to the next `detachLoRA` for the same file and key instead; moving them costs nothing
   /// there, while a discrete GPU would have to copy them out. Pass one only when the next model
   /// built can take them: until then they stay resident outside the cache's size limit.
+  ///
+  /// Weights read on demand (`isOnDemand`) hold no memory, so a model streamed that way is not
+  /// cached: there is nothing to keep, and at its nominal size it would evict models that are in
+  /// memory. A model that streams only some of its layers (a partly offloaded denoiser) passes
+  /// `keepsPartlyOnDemand`, which caches it at the size of the weights it does hold.
   public func attach(
-    _ file: String, from parameters: @autoclosure () -> Model.Parameters, loRAKey: String? = nil
+    _ file: String, from parameters: @autoclosure () -> Model.Parameters, loRAKey: String? = nil,
+    keepsPartlyOnDemand: Bool = false
   ) {
     guard maxTotalCacheSize > 0 else { return }
     switch memorySubsystem {
@@ -224,15 +248,22 @@ extension WeightsCache {
       var size = parameters.size  // Make sure we grab size prior to detach.
       var weights = [(key: String, value: AnyTensor)]()
       var lora = [(key: String, value: AnyTensor)]()
+      var isPartlyOnDemand = false
       for keyValue in parameters.detach(.GPU(0)) {
         if Self.isLoRAParameter(keyValue.key) {
           size = UInt64(max(Int(size) - keyValue.value.size, 0))
           lora.append(keyValue)
         } else {
+          if Self.isOnDemand(keyValue.value) {
+            size = UInt64(max(Int(size) - keyValue.value.size, 0))
+            isPartlyOnDemand = true
+          }
           weights.append(keyValue)
         }
       }
-      self[file] = (size: size, weights: weights)
+      if !isPartlyOnDemand || keepsPartlyOnDemand {
+        self[file] = (size: size, weights: weights)
+      }
       if let loRAKey = loRAKey {
         loRAHandover = lora.isEmpty ? nil : (file: file, loRAKey: loRAKey, weights: lora)
       }
