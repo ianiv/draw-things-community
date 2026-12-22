@@ -105,18 +105,21 @@ public final class WeightsCache {
   /// its text encoder and for sampling.
   public static let runMemory: UInt64 = 8 * 1_024 * 1_024 * 1_024
 
-  /// Evicts other models until one of `size` bytes fits beside the rest within the limit, and in
-  /// `availableMemory` together with `runMemory`: the limit is about weights only, so a cache that
-  /// keeps to it can still push a large picture's run into swap. Does nothing if `file` is cached
-  /// already or fits in no cache of this limit. Call it before loading a model: what the model
-  /// needs is otherwise only taken from the others when it is cached itself, after its run.
-  public func makeRoom(for file: String, size: UInt64, availableMemory: UInt64) {
-    guard map[file] == nil, size <= maxTotalCacheSize else { return }
-    evict(for: size)
+  /// Evicts models, smallest first, until `availableMemory` holds what a run is about to take:
+  /// `runMemory`, and `size` for its model's weights unless they are cached under `file` already.
+  /// `file` itself and the entries `isUsed` names stay.
+  ///
+  /// `maxTotalCacheSize` has no part in it. It bounds what stays between runs, and the cache keeps
+  /// to it when the model is cached after its run; until then the model stands beside the others,
+  /// whatever the limit says, and only the memory decides whether that swaps.
+  public func makeRoom(
+    for file: String, size: UInt64, availableMemory: UInt64, keeping isUsed: (String) -> Bool
+  ) {
+    let needed = Self.runMemory + (map[file] == nil ? size : 0)
     var availableMemory = availableMemory
-    while availableMemory < size + Self.runMemory, let item = heap.popMin() {
-      map[item.file] = nil
-      currentTotalSize -= item.size
+    for item in map.values.sorted() where item.file != file && !isUsed(item.file) {
+      guard availableMemory < needed else { return }
+      _ = remove(at: item.file)
       availableMemory += item.size
     }
   }

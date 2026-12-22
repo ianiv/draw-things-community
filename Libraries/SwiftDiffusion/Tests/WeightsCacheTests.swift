@@ -124,37 +124,55 @@ final class WeightsCacheTests: XCTestCase {
     XCTAssertEqual(cache.count, 2)
   }
 
-  func testMakingRoomKeepsToTheLimit() {
+  private func fullCache() -> WeightsCache {
     let cache = WeightsCache(maxTotalCacheSize: 100, memorySubsystem: .UMA)
     cache["small"] = (size: 20, weights: [])
-    cache["large"] = (size: 60, weights: [])
-    cache.makeRoom(for: "next", size: 20, availableMemory: .max)
-    XCTAssertEqual(cache.count, 2)
-    // Already cached, or too large for the limit: evicting others gains nothing.
-    cache.makeRoom(for: "large", size: 90, availableMemory: 0)
-    cache.makeRoom(for: "next", size: 101, availableMemory: 0)
-    XCTAssertEqual(cache.count, 2)
-    cache.makeRoom(for: "next", size: 40, availableMemory: .max)
+    cache["medium"] = (size: 30, weights: [])
+    cache["large"] = (size: 50, weights: [])
+    return cache
+  }
+
+  func testMakingRoomEvictsTheSmallestUntilTheMemorySuffices() {
+    let cache = fullCache()
+    let needed = WeightsCache.runMemory + 10
+    // The limit is full, but there is memory for the next model beside the others.
+    cache.makeRoom(for: "next", size: 10, availableMemory: needed) { _ in false }
+    XCTAssertEqual(cache.count, 3)
+    cache.makeRoom(for: "next", size: 10, availableMemory: needed - 20) { _ in false }
     XCTAssertNil(cache["small"])
-    XCTAssertEqual(cache["large"]?.size, 60)
-    cache.makeRoom(for: "next", size: 41, availableMemory: .max)
+    XCTAssertEqual(cache.count, 2)
+    XCTAssertEqual(cache.totalSize, 80)
+    // Larger than the limit: it is never cached, but it takes its memory all the same.
+    cache.makeRoom(for: "next", size: 101, availableMemory: WeightsCache.runMemory + 71) {
+      _ in false
+    }
+    XCTAssertNil(cache["medium"])
+    XCTAssertEqual(cache["large"]?.size, 50)
+    cache.makeRoom(for: "next", size: 10, availableMemory: 0) { _ in false }
     XCTAssertEqual(cache.count, 0)
     XCTAssertEqual(cache.totalSize, 0)
   }
 
-  func testMakingRoomKeepsToTheAvailableMemory() {
-    let cache = WeightsCache(maxTotalCacheSize: 100, memorySubsystem: .UMA)
-    cache["small"] = (size: 20, weights: [])
-    cache["large"] = (size: 60, weights: [])
-    let needed = WeightsCache.runMemory + 10
-    cache.makeRoom(for: "next", size: 10, availableMemory: needed)
-    XCTAssertEqual(cache.count, 2)
-    // Evicting the small one frees all that is missing.
-    cache.makeRoom(for: "next", size: 10, availableMemory: needed - 20)
-    XCTAssertNil(cache["small"])
-    XCTAssertEqual(cache["large"]?.size, 60)
-    cache.makeRoom(for: "next", size: 10, availableMemory: 0)
-    XCTAssertEqual(cache.count, 0)
-    XCTAssertEqual(cache.totalSize, 0)
+  func testMakingRoomForACachedModelCountsOnlyItsRun() {
+    let cache = fullCache()
+    cache.makeRoom(for: "small", size: 20, availableMemory: WeightsCache.runMemory) { _ in false }
+    XCTAssertEqual(cache.count, 3)
+    cache.makeRoom(for: "small", size: 20, availableMemory: WeightsCache.runMemory - 1) {
+      _ in false
+    }
+    XCTAssertEqual(cache["small"]?.size, 20)
+    XCTAssertNil(cache["medium"])
+    XCTAssertEqual(cache["large"]?.size, 50)
+    cache.makeRoom(for: "small", size: 20, availableMemory: 0) { _ in false }
+    XCTAssertEqual(cache["small"]?.size, 20)
+    XCTAssertEqual(cache.count, 1)
+  }
+
+  func testMakingRoomKeepsWhatTheRunUses() {
+    let cache = fullCache()
+    cache.makeRoom(for: "next", size: 10, availableMemory: 0) { $0 == "small" }
+    XCTAssertEqual(cache["small"]?.size, 20)
+    XCTAssertEqual(cache.count, 1)
+    XCTAssertEqual(cache.totalSize, 20)
   }
 }

@@ -24,8 +24,9 @@ public enum TensorData {
   /// The bytes of a store with its external one: about what its weights take once they are loaded.
   public static func fileSize(for filePath: String) -> UInt64 {
     return [filePath, externalStore(filePath: filePath)].reduce(0) {
-      let size = (try? URL(fileURLWithPath: $1).resourceValues(forKeys: [.fileSizeKey]))?.fileSize
-      return $0 + UInt64(size ?? 0)
+      // The size of a link is that of the link itself.
+      let url = URL(fileURLWithPath: $1).resolvingSymlinksInPath()
+      return $0 + UInt64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
     }
   }
 

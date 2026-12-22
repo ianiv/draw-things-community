@@ -83,6 +83,15 @@ swift_test(
 )
 
 swift_test(
+    name = "WeightsRoomTests",
+    srcs = ["Tests/WeightsRoomTests.swift"],
+    deps = [
+        ":LocalImageGenerator",
+        "//Libraries/WeightsCache",
+    ],
+)
+
+swift_test(
     name = "Ideogram4SamplerTests",
     srcs = ["Tests/Ideogram4SamplerTests.swift"],
     deps = [

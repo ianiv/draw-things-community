@@ -5249,10 +5249,12 @@ extension LocalImageGenerator {
     let highPrecisionForAutoencoder = ModelZoo.isHighPrecisionAutoencoderForModel(file)
     let graph = DynamicGraph()
     if !externalOnDemand {
-      let filePath = ModelZoo.filePathForModelDownloaded(file)
-      weightsCache.makeRoom(
-        for: filePath + sampler.suffix, size: TensorData.fileSize(for: filePath),
-        availableMemory: DeviceCapability.availableMemory)
+      WeightsRoom.make(
+        for: ModelZoo.filePathForModelDownloaded(file), suffix: sampler.suffix,
+        otherFilePaths: (textEncoderFiles + ModelZoo.stageModelsForModel(file)).map {
+          ModelZoo.filePathForModelDownloaded($0)
+        } + [refiner?.filePath].compactMap { $0 },
+        in: weightsCache)
     }
     if externalOnDemand
       || externalOnDemandPartially(
@@ -6835,10 +6837,12 @@ extension LocalImageGenerator {
       scale: imageScale)
     let graph = DynamicGraph()
     if !externalOnDemand {
-      let filePath = ModelZoo.filePathForModelDownloaded(file)
-      weightsCache.makeRoom(
-        for: filePath + sampler.suffix, size: TensorData.fileSize(for: filePath),
-        availableMemory: DeviceCapability.availableMemory)
+      WeightsRoom.make(
+        for: ModelZoo.filePathForModelDownloaded(file), suffix: sampler.suffix,
+        otherFilePaths: (textEncoderFiles + ModelZoo.stageModelsForModel(file)).map {
+          ModelZoo.filePathForModelDownloaded($0)
+        } + [refiner?.filePath].compactMap { $0 },
+        in: weightsCache)
     }
     if externalOnDemand
       || externalOnDemandPartially(
@@ -8360,10 +8364,12 @@ extension LocalImageGenerator {
     let initTimestep = sampler.timestep(for: strength, sampling: sampling)
     let graph = DynamicGraph()
     if !externalOnDemand {
-      let filePath = ModelZoo.filePathForModelDownloaded(file)
-      weightsCache.makeRoom(
-        for: filePath + sampler.suffix, size: TensorData.fileSize(for: filePath),
-        availableMemory: DeviceCapability.availableMemory)
+      WeightsRoom.make(
+        for: ModelZoo.filePathForModelDownloaded(file), suffix: sampler.suffix,
+        otherFilePaths: (textEncoderFiles + ModelZoo.stageModelsForModel(file)).map {
+          ModelZoo.filePathForModelDownloaded($0)
+        } + [refiner?.filePath].compactMap { $0 },
+        in: weightsCache)
     }
     if externalOnDemand
       || externalOnDemandPartially(
@@ -9343,10 +9349,12 @@ extension LocalImageGenerator {
     let initTimestep = sampler.timestep(for: strength, sampling: sampling)
     let graph = DynamicGraph()
     if !externalOnDemand {
-      let filePath = ModelZoo.filePathForModelDownloaded(file)
-      weightsCache.makeRoom(
-        for: filePath + sampler.suffix, size: TensorData.fileSize(for: filePath),
-        availableMemory: DeviceCapability.availableMemory)
+      WeightsRoom.make(
+        for: ModelZoo.filePathForModelDownloaded(file), suffix: sampler.suffix,
+        otherFilePaths: (textEncoderFiles + ModelZoo.stageModelsForModel(file)).map {
+          ModelZoo.filePathForModelDownloaded($0)
+        } + [refiner?.filePath].compactMap { $0 },
+        in: weightsCache)
     }
     if externalOnDemand
       || externalOnDemandPartially(
