@@ -57,6 +57,123 @@ final class FirstStageTests: XCTestCase {
     }
   }
 
+  /// A stand-in for MiniMax H3 Image's decoder: each latent's first three channels fill its 16 by 16
+  /// pixels, so overlapping tiles agree, and the blended picture is the latent enlarged only if
+  /// every tile was decoded and put in its place. `onDecode` gets each decode's batch size.
+  private func h3ImageDecoder(
+    height: Int, width: Int, batchSize: Int, onDecode: @escaping (Int) -> Void
+  ) -> Model {
+    let input = Input()
+    let rotary = Input()
+    let zero = Input()
+    let checked = input.debug { tensors, _ in
+      onDecode(tensors[0]!.shape[0])
+    }
+    let channels = checked.reshaped(
+      .NHWC(batchSize, height, width, 3), offset: [0, 0, 0, 0],
+      strides: [height * width * 24, width * 24, 24, 1]
+    ).contiguous()
+    let pixels = Upsample(.nearest, widthScale: 16, heightScale: 16)(channels)
+    return Model([input, rotary, zero], [pixels])
+  }
+
+  /// Values that differ between neighboring latents in both directions and are exact in Float16.
+  private func h3ImageLatent(height: Int, width: Int) -> Tensor<Float16> {
+    var latent = Tensor<Float16>(.CPU, .NHWC(1, height, width, 24))
+    for y in 0..<height {
+      for x in 0..<width {
+        for channel in 0..<24 {
+          latent[0, y, x, channel] = Float16((y * 37 + x * 11 + channel * 5) % 128) / 128
+        }
+      }
+    }
+    return latent
+  }
+
+  private func assertEnlarged(
+    _ result: Tensor<Float16>, _ latent: Tensor<Float16>, _ name: String
+  ) {
+    let height = latent.shape[1]
+    let width = latent.shape[2]
+    XCTAssertEqual(Array(result.shape), [1, height * 16, width * 16, 3], name)
+    guard Array(result.shape) == [1, height * 16, width * 16, 3] else { return }
+    // The decoder's output is ImageNet-normalized; the stage turns it into [-1, 1] pixels.
+    let mean: [Float] = [0.485, 0.456, 0.406]
+    let std: [Float] = [0.229, 0.224, 0.225]
+    var largest: Float = 0
+    for y in 0..<(height * 16) {
+      for x in 0..<(width * 16) {
+        for channel in 0..<3 {
+          let value = Float(latent[0, y / 16, x / 16, channel])
+          let expected = (value * std[channel] + mean[channel]) * 2 - 1
+          largest = max(largest, abs(Float(result[0, y, x, channel]) - expected))
+        }
+      }
+    }
+    // Neighboring latents differ by at least 0.03 here; Float16 rounding stays far below that.
+    XCTAssertLessThan(largest, 0.003, name)
+  }
+
+  func testMiniMaxH3ImageDecodesEveryTileInItsPlace() {
+    let graph = DynamicGraph()
+    graph.withNoGrad {
+      // Tiles are 16 latents wide and start 12 apart; eight are decoded at once.
+      for (height, width, tiles) in [
+        (16, 16, 1), (16, 17, 2), (17, 16, 2), (52, 76, 24), (48, 84, 28), (84, 48, 28),
+        (96, 96, 64),
+      ] {
+        let name = "\(width * 16)x\(height * 16)"
+        let latent = h3ImageLatent(height: height, width: width)
+        var batchSizes = [Int]()
+        let decoder = h3ImageDecoder(
+          height: 16, width: 16, batchSize: tiles > 1 ? 8 : 1, onDecode: { batchSizes.append($0) })
+        let result = stage(version: .minimaxH3Image, tilePixels: 256, tiled: false).decode(
+          graph.variable(latent.toGPU(0)), decoder: decoder, cancellation: { _ in }
+        ).0.rawValue.toCPU()
+        graph.joined()
+        XCTAssertEqual(
+          batchSizes, Array(repeating: tiles > 1 ? 8 : 1, count: (tiles + 7) / 8), name)
+        assertEnlarged(result, latent, name)
+      }
+    }
+  }
+
+  func testMiniMaxH3ImageDecodeStopsWhenCancelled() {
+    let graph = DynamicGraph()
+    graph.withNoGrad {
+      let latent = h3ImageLatent(height: 96, width: 96)
+      let stage = stage(version: .minimaxH3Image, tilePixels: 256, tiled: false)
+      var cancel: (() -> Void)? = nil
+      var decodes = 0
+      let decoder = h3ImageDecoder(height: 16, width: 16, batchSize: 8) { _ in
+        decodes += 1
+        guard decodes == 3 else { return }
+        // The app cancels from another thread than the one that decodes.
+        let cancelled = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+          cancel?()
+          cancelled.signal()
+        }
+        XCTAssertEqual(cancelled.wait(timeout: .now() + 10), .success)
+      }
+      let result = stage.decode(
+        graph.variable(latent.toGPU(0)), decoder: decoder, cancellation: { cancel = $0 }
+      ).0
+      graph.joined()
+      XCTAssertNotNil(cancel)
+      XCTAssertEqual(decodes, 3)
+      XCTAssertEqual(Array(result.shape), [1, 1_536, 1_536, 3])
+
+      // The next picture is whole.
+      let next = stage.decode(
+        graph.variable(latent.toGPU(0)),
+        decoder: h3ImageDecoder(height: 16, width: 16, batchSize: 8, onDecode: { _ in }),
+        cancellation: { _ in }
+      ).0.rawValue.toCPU()
+      assertEnlarged(next, latent, "after a cancelled decode")
+    }
+  }
+
   func testMiniMaxH3EncoderNormalizesPixelsBeforeTiling() {
     let graph = DynamicGraph()
     graph.withNoGrad {
