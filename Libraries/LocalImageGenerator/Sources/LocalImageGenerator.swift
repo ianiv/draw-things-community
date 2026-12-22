@@ -5248,6 +5248,11 @@ extension LocalImageGenerator {
     }
     let highPrecisionForAutoencoder = ModelZoo.isHighPrecisionAutoencoderForModel(file)
     let graph = DynamicGraph()
+    if !externalOnDemand {
+      let filePath = ModelZoo.filePathForModelDownloaded(file)
+      weightsCache.makeRoom(
+        for: filePath + sampler.suffix, size: TensorData.fileSize(for: filePath))
+    }
     if externalOnDemand
       || externalOnDemandPartially(
         version: modelVersion, memoryCapacity: DeviceCapability.memoryCapacity,
@@ -6828,6 +6833,11 @@ extension LocalImageGenerator {
     let isHighPrecisionVAEFallbackEnabled = DeviceCapability.isHighPrecisionVAEFallbackEnabled(
       scale: imageScale)
     let graph = DynamicGraph()
+    if !externalOnDemand {
+      let filePath = ModelZoo.filePathForModelDownloaded(file)
+      weightsCache.makeRoom(
+        for: filePath + sampler.suffix, size: TensorData.fileSize(for: filePath))
+    }
     if externalOnDemand
       || externalOnDemandPartially(
         version: modelVersion, memoryCapacity: DeviceCapability.memoryCapacity,
@@ -8347,6 +8357,11 @@ extension LocalImageGenerator {
       of: FloatType.self)
     let initTimestep = sampler.timestep(for: strength, sampling: sampling)
     let graph = DynamicGraph()
+    if !externalOnDemand {
+      let filePath = ModelZoo.filePathForModelDownloaded(file)
+      weightsCache.makeRoom(
+        for: filePath + sampler.suffix, size: TensorData.fileSize(for: filePath))
+    }
     if externalOnDemand
       || externalOnDemandPartially(
         version: modelVersion, memoryCapacity: DeviceCapability.memoryCapacity,
@@ -9324,6 +9339,11 @@ extension LocalImageGenerator {
       of: FloatType.self)
     let initTimestep = sampler.timestep(for: strength, sampling: sampling)
     let graph = DynamicGraph()
+    if !externalOnDemand {
+      let filePath = ModelZoo.filePathForModelDownloaded(file)
+      weightsCache.makeRoom(
+        for: filePath + sampler.suffix, size: TensorData.fileSize(for: filePath))
+    }
     if externalOnDemand
       || externalOnDemandPartially(
         version: modelVersion, memoryCapacity: DeviceCapability.memoryCapacity,

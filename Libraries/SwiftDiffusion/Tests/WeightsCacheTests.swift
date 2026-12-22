@@ -123,4 +123,22 @@ final class WeightsCacheTests: XCTestCase {
     cache["third"] = (size: 40, weights: [])
     XCTAssertEqual(cache.count, 2)
   }
+
+  func testMakingRoomEvictsOnlyWhatDoesNotFit() {
+    let cache = WeightsCache(maxTotalCacheSize: 100, memorySubsystem: .UMA)
+    cache["small"] = (size: 20, weights: [])
+    cache["large"] = (size: 60, weights: [])
+    cache.makeRoom(for: "next", size: 20)
+    XCTAssertEqual(cache.count, 2)
+    // Already cached, or too large for the limit: evicting others gains nothing.
+    cache.makeRoom(for: "large", size: 90)
+    cache.makeRoom(for: "next", size: 101)
+    XCTAssertEqual(cache.count, 2)
+    cache.makeRoom(for: "next", size: 40)
+    XCTAssertNil(cache["small"])
+    XCTAssertEqual(cache["large"]?.size, 60)
+    cache.makeRoom(for: "next", size: 41)
+    XCTAssertEqual(cache.count, 0)
+    XCTAssertEqual(cache.totalSize, 0)
+  }
 }

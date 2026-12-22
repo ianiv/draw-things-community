@@ -21,6 +21,14 @@ public enum TensorData {
     return fileSize < externalFileSize
   }
 
+  /// The bytes of a store with its external one: about what its weights take once they are loaded.
+  public static func fileSize(for filePath: String) -> UInt64 {
+    return [filePath, externalStore(filePath: filePath)].reduce(0) {
+      let size = (try? URL(fileURLWithPath: $1).resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+      return $0 + UInt64(size ?? 0)
+    }
+  }
+
   public static func makeCompactStore(
     for filePath: String, graph: DynamicGraph, progress: ((Double) -> Void)? = nil
   ) {

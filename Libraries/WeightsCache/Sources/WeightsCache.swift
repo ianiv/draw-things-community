@@ -101,6 +101,14 @@ public final class WeightsCache {
     return (size: item.size, weights: item.weights)
   }
 
+  /// Evicts other models until one of `size` bytes fits beside the rest, unless `file` is cached
+  /// already or fits in no cache of this limit. Call it before loading a model: what the model
+  /// needs is otherwise only taken from the others when it is cached itself, after its run.
+  public func makeRoom(for file: String, size: UInt64) {
+    guard map[file] == nil, size <= maxTotalCacheSize else { return }
+    evict(for: size)
+  }
+
   private func updateTimestamp(for file: String) {
     timestamp += 1
     map[file]?.timestamp = timestamp
