@@ -1,6 +1,10 @@
 import Collections
 import NNC
 
+#if canImport(Metal)
+  import Metal
+#endif
+
 public final class WeightsCache {
   public enum MemorySubsystem {
     case dGPU
@@ -97,6 +101,29 @@ public final class WeightsCache {
     return (size: item.size, weights: item.weights)
   }
 
+  /// What a run takes beside its model's weights: MiniMax H3 Image at 4,096 pixels up to 7 GiB, for
+  /// its text encoder and for sampling.
+  public static let runMemory: UInt64 = 8 * 1_024 * 1_024 * 1_024
+
+  /// Evicts models, smallest first, until `availableMemory` holds what a run is about to take:
+  /// `runMemory`, and `size` for its model's weights unless they are cached under `file` already.
+  /// `file` itself and the entries `isUsed` names stay.
+  ///
+  /// `maxTotalCacheSize` has no part in it. It bounds what stays between runs, and the cache keeps
+  /// to it when the model is cached after its run; until then the model stands beside the others,
+  /// whatever the limit says, and only the memory decides whether that swaps.
+  public func makeRoom(
+    for file: String, size: UInt64, availableMemory: UInt64, keeping isUsed: (String) -> Bool
+  ) {
+    let needed = Self.runMemory + (map[file] == nil ? size : 0)
+    var availableMemory = availableMemory
+    for item in map.values.sorted() where item.file != file && !isUsed(item.file) {
+      guard availableMemory < needed else { return }
+      _ = remove(at: item.file)
+      availableMemory += item.size
+    }
+  }
+
   private func updateTimestamp(for file: String) {
     timestamp += 1
     map[file]?.timestamp = timestamp
@@ -106,6 +133,7 @@ public final class WeightsCache {
   public func removeAll() {
     map.removeAll()
     heap = Heap()
+    currentTotalSize = 0
     textEncoderOutput = nil
     loRAHandover = nil
   }
@@ -209,13 +237,35 @@ extension WeightsCache {
     return names.subtracting(weights.map(\.key))
   }
 
+  /// Whether a GPU weight is mapped from its file only while an operation reads it (the store codec
+  /// `.externalOnDemand`). ccv's Metal backend then holds the file range in place of a buffer
+  /// (`MTLFileBackedBuffer` in ccv_nnc_mps.m).
+  static func isOnDemand(_ tensor: AnyTensor) -> Bool {
+    #if canImport(Metal)
+      guard case .GPU = tensor.kind, let data = tensor.cTensor.pointee.data.ptr else {
+        return false
+      }
+      return !(Unmanaged<AnyObject>.fromOpaque(data).takeUnretainedValue() is MTLBuffer)
+    #else
+      return false
+    #endif
+  }
+
   /// Caches the model's weights under `file`, without its LoRA parameters, which are freed. With a
   /// `loRAKey` (`LoRAConfiguration.weightsCacheKey`) on a unified memory device, they are handed
   /// over to the next `detachLoRA` for the same file and key instead; moving them costs nothing
   /// there, while a discrete GPU would have to copy them out. Pass one only when the next model
   /// built can take them: until then they stay resident outside the cache's size limit.
+  ///
+  /// Weights read on demand (`isOnDemand`) hold no memory, so a model counts at the size of its
+  /// other weights, and one that streams more than half of its bytes is not cached: there is little
+  /// to keep, and at its nominal size it would evict models that are in memory. The share decides
+  /// because the store decodes compressed weights (ezm7, fpzip) and those of another data type into
+  /// memory even when it is asked to read them on demand. A denoiser that streams some of its layers
+  /// (partial offload) passes `keepsPartlyOnDemand`, which caches it whatever the share.
   public func attach(
-    _ file: String, from parameters: @autoclosure () -> Model.Parameters, loRAKey: String? = nil
+    _ file: String, from parameters: @autoclosure () -> Model.Parameters, loRAKey: String? = nil,
+    keepsPartlyOnDemand: Bool = false
   ) {
     guard maxTotalCacheSize > 0 else { return }
     switch memorySubsystem {
@@ -224,15 +274,22 @@ extension WeightsCache {
       var size = parameters.size  // Make sure we grab size prior to detach.
       var weights = [(key: String, value: AnyTensor)]()
       var lora = [(key: String, value: AnyTensor)]()
+      var onDemandSize: UInt64 = 0
       for keyValue in parameters.detach(.GPU(0)) {
         if Self.isLoRAParameter(keyValue.key) {
           size = UInt64(max(Int(size) - keyValue.value.size, 0))
           lora.append(keyValue)
         } else {
+          if Self.isOnDemand(keyValue.value) {
+            size = UInt64(max(Int(size) - keyValue.value.size, 0))
+            onDemandSize += UInt64(keyValue.value.size)
+          }
           weights.append(keyValue)
         }
       }
-      self[file] = (size: size, weights: weights)
+      if keepsPartlyOnDemand || onDemandSize <= size {
+        self[file] = (size: size, weights: weights)
+      }
       if let loRAKey = loRAKey {
         loRAHandover = lora.isEmpty ? nil : (file: file, loRAKey: loRAKey, weights: lora)
       }

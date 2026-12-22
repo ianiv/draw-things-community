@@ -1125,6 +1125,9 @@ extension ModelPreloader {
     guard externalStore != self.externalStore else { return }
     self.externalStore = externalStore
     removeAllCache()
+    // Cached weights keep the way they were read, in memory or on demand, and are used again without
+    // asking the setting.
+    weightsCache.removeAll()
     if mode == .preload || mode == .coreml || mode == .unet {
       activeSentinel += 1
       delayedPreloadIfPossible(activeSentinel: activeSentinel, countdown: 4)
@@ -1465,7 +1468,7 @@ extension ModelPreloader {
       if let unet = unet, !unet.didMergeLoRA, let model = unet.model {
         weightsCache.attach(
           sampler.filePath + sampler.suffix, from: model.parameters,
-          loRAKey: handsOverLoRA ? unet.loRAWeightsCacheKey : nil)
+          loRAKey: handsOverLoRA ? unet.loRAWeightsCacheKey : nil, keepsPartlyOnDemand: true)
       }
       return try x.get().x
     case .kandinsky21, .pixart, .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .v1, .v2,

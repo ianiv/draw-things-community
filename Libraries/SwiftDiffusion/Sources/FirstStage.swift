@@ -313,6 +313,7 @@ extension FirstStage {
     let outputChannels: Int
     let causalAttentionMask: DynamicGraph.Tensor<Float>?
     var decoderInputs = [DynamicGraph.AnyTensor]()
+    var tilesPerDecode = 1
     switch version {
     case .v1, .v2, .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .pixart, .auraflow:
       let startWidth = tiledDecoding ? decodingTileSize.width : startWidth
@@ -445,10 +446,13 @@ extension FirstStage {
       decodingTileSize.width = min(startWidth, 16)
       decodingTileOverlap = 2
       tiledDecoding = startHeight > 16 || startWidth > 16
+      // A tile is only 261 tokens, too few to keep the GPU busy: eight at once take under half the
+      // time of eight in a row for 0.1 GiB more memory. Sixteen are no faster.
+      tilesPerDecode = tiledDecoding ? 8 : 1
       let tileHeight = decodingTileSize.height
       let tileWidth = decodingTileSize.width
       let placeholder = graph.variable(
-        .GPU(0), .NHWC(1, tileHeight, tileWidth, 24), of: FloatType.self)
+        .GPU(0), .NHWC(tilesPerDecode, tileHeight, tileWidth, 24), of: FloatType.self)
       let zero = graph.variable(.GPU(0), .HWC(1, 1, 1_024), of: Float.self)
       zero.full(0)
       let rotary = graph.variable(
@@ -458,7 +462,9 @@ extension FirstStage {
         ).toGPU(0))
       decoderInputs = [rotary, zero]
       decoder =
-        existingDecoder ?? MiniMaxH3ImageDecoder(latentHeight: tileHeight, latentWidth: tileWidth)
+        existingDecoder
+        ?? MiniMaxH3ImageDecoder(
+          latentHeight: tileHeight, latentWidth: tileWidth, batchSize: tilesPerDecode)
       if existingDecoder == nil {
         decoder.maxConcurrency = .limit(1)
         if highPrecision {
@@ -1181,7 +1187,7 @@ extension FirstStage {
             tileOverlap: decodingTileOverlap, outputChannels: outputChannels,
             scaleFactor: (scaleFactor, scaleFactorZ),
             temporalTiledDecodingConfiguration: temporalTiledDecodingConfiguration,
-            inputs: decoderInputs
+            inputs: decoderInputs, tilesPerDecode: tilesPerDecode
           )
         } else {
           result = internalDecode(
@@ -1206,7 +1212,7 @@ extension FirstStage {
             tileOverlap: decodingTileOverlap, outputChannels: outputChannels,
             scaleFactor: (scaleFactor, scaleFactorZ),
             temporalTiledDecodingConfiguration: temporalTiledDecodingConfiguration,
-            inputs: decoderInputs
+            inputs: decoderInputs, tilesPerDecode: tilesPerDecode
           )
         } else {
           result = internalDecode(
@@ -1238,7 +1244,7 @@ extension FirstStage {
             tileOverlap: decodingTileOverlap, outputChannels: outputChannels,
             scaleFactor: (scaleFactor, scaleFactorZ),
             temporalTiledDecodingConfiguration: temporalTiledDecodingConfiguration,
-            inputs: decoderInputs
+            inputs: decoderInputs, tilesPerDecode: tilesPerDecode
           )
         } else {
           partial = internalDecode(
@@ -1264,7 +1270,7 @@ extension FirstStage {
             tileSize: decodingTileSize, tileOverlap: decodingTileOverlap,
             outputChannels: outputChannels, scaleFactor: (scaleFactor, scaleFactorZ),
             temporalTiledDecodingConfiguration: temporalTiledDecodingConfiguration,
-            inputs: decoderInputs)
+            inputs: decoderInputs, tilesPerDecode: tilesPerDecode)
         } else {
           partial = internalDecode(
             zEnc,
@@ -2383,7 +2389,8 @@ extension FirstStage {
     _ z: DynamicGraph.Tensor<T>, causalAttentionMask: DynamicGraph.Tensor<T>?, decoder: Model,
     transparentDecoder: Model?,
     tileSize: (width: Int, height: Int), tileOverlap: Int, outputChannels: Int,
-    scaleFactor: (spatial: Int, temporal: Int), inputs: [DynamicGraph.AnyTensor] = []
+    scaleFactor: (spatial: Int, temporal: Int), inputs: [DynamicGraph.AnyTensor] = [],
+    tilesPerDecode: Int = 1
   ) -> DynamicGraph.Tensor<T> {
     let shape = z.shape
     let channels = shape[3]
@@ -2400,7 +2407,6 @@ extension FirstStage {
       (shape[2] - tileOverlap * 2 + (tileSize.width - tileOverlap * 2) - 1)
       / (tileSize.width - tileOverlap * 2)
     let graph = z.graph
-    var decodedRawValues = [Tensor<T>]()
     let resultBatchSize = (shape[0] - 1) * scaleFactor.temporal + 1
     guard !isCancelled.load(ordering: .acquiring) else {
       return graph.variable(
@@ -2410,33 +2416,80 @@ extension FirstStage {
             resultBatchSize, shape[1] * scaleFactor.spatial, shape[2] * scaleFactor.spatial,
             outputChannels)))
     }
-    for y in 0..<yTiles {
-      let yOfs = y * (tileSize.height - tileOverlap * 2) + (y > 0 ? tileOverlap : 0)
-      let (inputStartYPad, inputEndYPad) = paddedTileStartAndEnd(
-        iOfs: yOfs, length: shape[1], tileSize: tileSize.height, tileOverlap: tileOverlap)
-      for x in 0..<xTiles {
-        let xOfs = x * (tileSize.width - tileOverlap * 2) + (x > 0 ? tileOverlap : 0)
-        let (inputStartXPad, inputEndXPad) = paddedTileStartAndEnd(
-          iOfs: xOfs, length: shape[2], tileSize: tileSize.width, tileOverlap: tileOverlap)
-        decodedRawValues.append(
-          internalDecode(
+    // Without a stream, each decode waits for the GPU, which then idles until the next one is
+    // encoded, and so does each copy to the CPU. H3 Image has hundreds of small tiles (441 at 4,096
+    // pixels, 384 KB each), so its tiles are queued on a stream and copied `tilesPerTransfer` at a
+    // time.
+    let tilesPerTransfer = version == .minimaxH3Image ? 32 : 1
+    let streamContext = tilesPerTransfer > 1 ? StreamContext(.GPU(0)) : nil
+    var tileInputs = [DynamicGraph.Tensor<T>]()
+    var decodedTiles = [DynamicGraph.Tensor<T>]()
+    var decodedRawValues = [Tensor<T>]()
+    var framesPerTile = resultBatchSize
+    func concatenated(_ tiles: [DynamicGraph.Tensor<T>]) -> DynamicGraph.Tensor<T> {
+      guard tiles.count > 1 else { return tiles[0] }
+      return Concat(axis: 0)(inputs: tiles[0], Array(tiles.dropFirst()))[0].as(of: T.self)
+    }
+    func transferDecodedTiles() {
+      guard !decodedTiles.isEmpty else { return }
+      let tiles = concatenated(decodedTiles)
+      graph.joined()
+      decodedRawValues.append(tiles.rawValue.toCPU())
+      decodedTiles.removeAll()
+    }
+    func decodeTileInputs() {
+      guard let last = tileInputs.last else { return }
+      // The decoder has a fixed batch size; what fills up the last batch is never blended.
+      tileInputs += Array(repeating: last, count: tilesPerDecode - tileInputs.count)
+      let decoded = internalDecode(
+        concatenated(tileInputs), causalAttentionMask: causalAttentionMask, decoder: decoder,
+        transparentDecoder: transparentDecoder, inputs: inputs)
+      framesPerTile = decoded.shape[0] / tilesPerDecode
+      decodedTiles.append(decoded)
+      tileInputs.removeAll()
+      if decodedTiles.count * tilesPerDecode >= tilesPerTransfer {
+        transferDecodedTiles()
+      }
+    }
+    func decodeTiles() {
+      for y in 0..<yTiles {
+        let yOfs = y * (tileSize.height - tileOverlap * 2) + (y > 0 ? tileOverlap : 0)
+        let (inputStartYPad, inputEndYPad) = paddedTileStartAndEnd(
+          iOfs: yOfs, length: shape[1], tileSize: tileSize.height, tileOverlap: tileOverlap)
+        for x in 0..<xTiles {
+          let xOfs = x * (tileSize.width - tileOverlap * 2) + (x > 0 ? tileOverlap : 0)
+          let (inputStartXPad, inputEndXPad) = paddedTileStartAndEnd(
+            iOfs: xOfs, length: shape[2], tileSize: tileSize.width, tileOverlap: tileOverlap)
+          tileInputs.append(
             z[
               0..<batchSize, inputStartYPad..<inputEndYPad, inputStartXPad..<inputEndXPad,
               0..<channels
-            ].copied(), causalAttentionMask: causalAttentionMask, decoder: decoder,
-            transparentDecoder: transparentDecoder, inputs: inputs
-          ).rawValue.toCPU())
-        guard !isCancelled.load(ordering: .acquiring) else {
-          return graph.variable(
-            Tensor<T>(
-              .GPU(0),
-              .NHWC(
-                resultBatchSize, shape[1] * scaleFactor.spatial, shape[2] * scaleFactor.spatial,
-                outputChannels)))
+            ].copied())
+          if tileInputs.count >= tilesPerDecode {
+            decodeTileInputs()
+          }
+          guard !isCancelled.load(ordering: .acquiring) else { return }
         }
       }
+      decodeTileInputs()
+      transferDecodedTiles()
     }
-    graph.joined()
+    if let streamContext {
+      graph.withStream(streamContext) {
+        decodeTiles()
+      }
+      streamContext.joined()
+    } else {
+      decodeTiles()
+    }
+    guard !isCancelled.load(ordering: .acquiring) else {
+      return graph.variable(
+        Tensor<T>(
+          .GPU(0),
+          .NHWC(
+            resultBatchSize, shape[1] * scaleFactor.spatial, shape[2] * scaleFactor.spatial,
+            outputChannels)))
+    }
     let (xWeightsAndIndexes, yWeightsAndIndexes) = xyTileWeightsAndIndexes(
       width: shape[2] * scaleFactor.spatial, height: shape[1] * scaleFactor.spatial, xTiles: xTiles,
       yTiles: yTiles,
@@ -2450,46 +2503,43 @@ extension FirstStage {
         resultBatchSize, shape[1] * scaleFactor.spatial, shape[2] * scaleFactor.spatial,
         outputChannels))
     let inputChannels = decodedRawValues.first?.shape[3] ?? outputChannels
+    let width = shape[2] * scaleFactor.spatial
+    let height = shape[1] * scaleFactor.spatial
+    let tileFrameSize =
+      tileSize.width * scaleFactor.spatial * tileSize.height * scaleFactor.spatial * inputChannels
     result.withUnsafeMutableBytes {
       guard let rfp = $0.baseAddress?.assumingMemoryBound(to: T.self) else { return }
       withExtendedLifetime(decodedRawValues) {
-        DispatchQueue.concurrentPerform(iterations: resultBatchSize) { t in
-          var fp =
-            rfp + t * shape[1] * scaleFactor.spatial * shape[2] * scaleFactor.spatial
-            * outputChannels
-          let tOffset =
-            t * tileSize.width * scaleFactor.spatial * inputChannels * tileSize.height
-            * scaleFactor.spatial
-          let vmap = decodedRawValues.map {
-            let v: UnsafePointer<T> = $0.withUnsafeBytes {
-              let v = $0.baseAddress?.assumingMemoryBound(to: T.self)
-              return v! + tOffset
+        let tiles: [UnsafePointer<T>] = decodedRawValues.flatMap { value in
+          value.withUnsafeBytes {
+            let v = $0.baseAddress!.assumingMemoryBound(to: T.self)
+            return stride(from: 0, to: value.shape[0], by: framesPerTile).map {
+              v + $0 * tileFrameSize
             }
-            return v
           }
-          for j in 0..<(shape[1] * scaleFactor.spatial) {
-            let yWeightAndIndex = yWeightsAndIndexes[j]
-            for i in 0..<(shape[2] * scaleFactor.spatial) {
-              let xWeightAndIndex = xWeightsAndIndexes[i]
-              for k in 0..<outputChannels {
-                fp[k] = 0
-              }
-              for y in yWeightAndIndex {
-                let yOffset =
-                  y.offset * tileSize.width * scaleFactor.spatial * inputChannels
-                for x in xWeightAndIndex {
-                  let weight = T(x.weight * y.weight)
-                  let index = y.index * xTiles + x.index
-                  var v = vmap[index]
-                  // Note that while result is outputChannels, this is padded to 4 i.e. channels.
-                  v += x.offset * inputChannels + yOffset
-                  for k in 0..<outputChannels {
-                    fp[k] += v[k] * weight
-                  }
+        }
+        DispatchQueue.concurrentPerform(iterations: resultBatchSize * height) { row in
+          let tOffset = row / height * tileFrameSize
+          var fp = rfp + row * width * outputChannels
+          let yWeightAndIndex = yWeightsAndIndexes[row % height]
+          for i in 0..<width {
+            let xWeightAndIndex = xWeightsAndIndexes[i]
+            for k in 0..<outputChannels {
+              fp[k] = 0
+            }
+            for y in yWeightAndIndex {
+              let yOffset =
+                tOffset + y.offset * tileSize.width * scaleFactor.spatial * inputChannels
+              for x in xWeightAndIndex {
+                let weight = T(x.weight * y.weight)
+                // Note that while result is outputChannels, this is padded to 4 i.e. channels.
+                let v = tiles[y.index * xTiles + x.index] + x.offset * inputChannels + yOffset
+                for k in 0..<outputChannels {
+                  fp[k] += v[k] * weight
                 }
               }
-              fp += outputChannels
             }
+            fp += outputChannels
           }
         }
       }
@@ -2503,7 +2553,7 @@ extension FirstStage {
     tileSize: (depth: Int, width: Int, height: Int), tileOverlap: Int, outputChannels: Int,
     scaleFactor: (spatial: Int, temporal: Int),
     temporalTiledDecodingConfiguration: TemporalTiledDecodingConfiguration?,
-    inputs: [DynamicGraph.AnyTensor] = []
+    inputs: [DynamicGraph.AnyTensor] = [], tilesPerDecode: Int = 1
   ) -> DynamicGraph.Tensor<T> {
     let frameDrop = temporalTiledDecodingConfiguration?.frameDrop
     guard tileSize.depth > 1 && (tileSize.depth < z.shape[0] || frameDrop != nil) else {
@@ -2511,7 +2561,8 @@ extension FirstStage {
         z, causalAttentionMask: causalAttentionMask, decoder: decoder,
         transparentDecoder: transparentDecoder,
         tileSize: (width: tileSize.width, height: tileSize.height), tileOverlap: tileOverlap,
-        outputChannels: outputChannels, scaleFactor: scaleFactor, inputs: inputs)
+        outputChannels: outputChannels, scaleFactor: scaleFactor, inputs: inputs,
+        tilesPerDecode: tilesPerDecode)
     }
     let shape = z.shape
     let channels = shape[3]

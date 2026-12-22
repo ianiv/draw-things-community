@@ -101,6 +101,21 @@ swift_test(
 )
 
 swift_test(
+    name = "WeightsCacheTests",
+    srcs = ["Tests/WeightsCacheTests.swift"],
+    tags = [
+        "manual",
+        "requires-gpu",
+    ],
+    deps = [
+        ":SwiftDiffusion",
+        "//Libraries/SwiftLLM",
+        "//Libraries/WeightsCache",
+        "@s4nnc//nnc",
+    ],
+)
+
+swift_test(
     name = "TeaCacheTests",
     srcs = ["Tests/TeaCacheTests.swift"],
     tags = [
