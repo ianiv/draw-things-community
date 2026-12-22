@@ -130,7 +130,7 @@ func MiniMaxH3VideoDecoderRotaryEmbedding(latentFrames: Int, latentHeight: Int, 
   return rotary
 }
 
-func H3VideoDecoderAttention(sequenceLength: Int, hiddenSize: Int) -> Model {
+func H3VideoDecoderAttention(sequenceLength: Int, hiddenSize: Int, batchSize: Int = 1) -> Model {
   let x = Input()
   let rot = Input()
   let q = Dense(count: hiddenSize, name: "to_q")
@@ -138,27 +138,28 @@ func H3VideoDecoderAttention(sequenceLength: Int, hiddenSize: Int) -> Model {
   let v = Dense(count: hiddenSize, name: "to_v")
   let qNorm = RMSNorm(epsilon: 1e-5, axis: [3], elementwiseAffine: false)
   let kNorm = RMSNorm(epsilon: 1e-5, axis: [3], elementwiseAffine: false)
-  var queries = q(x).reshaped(.NHWC(1, sequenceLength, hiddenSize / 64, 64))
-  var keys = k(x).reshaped(.NHWC(1, sequenceLength, hiddenSize / 64, 64))
-  let values = v(x).reshaped(.NHWC(1, sequenceLength, hiddenSize / 64, 64))
+  var queries = q(x).reshaped(.NHWC(batchSize, sequenceLength, hiddenSize / 64, 64))
+  var keys = k(x).reshaped(.NHWC(batchSize, sequenceLength, hiddenSize / 64, 64))
+  let values = v(x).reshaped(.NHWC(batchSize, sequenceLength, hiddenSize / 64, 64))
   queries = Functional.cmul(left: qNorm(queries), right: rot)
   keys = Functional.cmul(left: kNorm(keys), right: rot)
   let attention = ScaledDotProductAttention(
     scale: 1 / Float(64).squareRoot(), flags: [.Float16])
   let attended = attention(queries, keys, values).reshaped([
-    1, sequenceLength, hiddenSize,
+    batchSize, sequenceLength, hiddenSize,
   ])
   let output = Dense(count: hiddenSize, name: "to_out")
   return Model([x, rot], [output(attended)])
 }
 
-func H3VideoDecoderBlock(sequenceLength: Int, hiddenSize: Int, feedForwardSize: Int = 8_192)
-  -> Model
-{
+func H3VideoDecoderBlock(
+  sequenceLength: Int, hiddenSize: Int, feedForwardSize: Int = 8_192, batchSize: Int = 1
+) -> Model {
   let x = Input()
   let rot = Input()
   let norm1 = RMSNorm(epsilon: 1e-5, axis: [2], name: "norm1")
-  let attention = H3VideoDecoderAttention(sequenceLength: sequenceLength, hiddenSize: hiddenSize)
+  let attention = H3VideoDecoderAttention(
+    sequenceLength: sequenceLength, hiddenSize: hiddenSize, batchSize: batchSize)
   let scale1 = Parameter<Float>(
     .GPU(0), .HWC(1, 1, hiddenSize), name: "scale1")
   var out =
@@ -258,8 +259,11 @@ func MiniMaxH3ImageDecoderRotaryEmbedding(latentHeight: Int, latentWidth: Int) -
 }
 
 /// The MiniMax H3 Image decoder: the H3 video decoder's ViT stack as a 2D decoder of one frame
-/// (1,024 wide, 24 layers, 16x16 pixel patches), following `MiniMaxH3ImageVAE` in ComfyUI.
-public func MiniMaxH3ImageDecoder(latentHeight: Int, latentWidth: Int) -> Model {
+/// (1,024 wide, 24 layers, 16x16 pixel patches), following `MiniMaxH3ImageVAE` in ComfyUI. A batch
+/// decodes that many latents at once, each on its own.
+public func MiniMaxH3ImageDecoder(latentHeight: Int, latentWidth: Int, batchSize: Int = 1)
+  -> Model
+{
   let hiddenSize = 1_024
   let numPatches = latentHeight * latentWidth
   let latentTokens = Input()
@@ -267,24 +271,29 @@ public func MiniMaxH3ImageDecoder(latentHeight: Int, latentWidth: Int) -> Model 
   let zeroToken = Input()
   let postQuant = Dense(count: 24, name: "post_quant_conv")
   let input = Dense(count: hiddenSize, name: "decoder_proj_in")
-  var out = input(postQuant(latentTokens.reshaped(.HWC(1, numPatches, 24)))).to(.Float32)
+  var out = input(postQuant(latentTokens.reshaped(.HWC(batchSize, numPatches, 24)))).to(.Float32)
   let registers = Parameter<Float>(.GPU(0), .HWC(1, 4, hiddenSize), name: "register_tokens")
-  out = Functional.concat(axis: 1, out, registers, zeroToken)
+  let suffix = Functional.concat(axis: 1, registers, zeroToken)
+  out = Functional.concat(
+    axis: 1, out,
+    batchSize == 1
+      ? suffix : Concat(axis: 0)(Array(repeating: suffix, count: batchSize)))
   let sequenceLength = numPatches + 4 + 1
   for _ in 0..<24 {
     let block = H3VideoDecoderBlock(
-      sequenceLength: sequenceLength, hiddenSize: hiddenSize, feedForwardSize: 4 * hiddenSize)
+      sequenceLength: sequenceLength, hiddenSize: hiddenSize, feedForwardSize: 4 * hiddenSize,
+      batchSize: batchSize)
     out = block(out, rot)
   }
   let norm = LayerNorm(epsilon: 1e-5, axis: [2], name: "decoder_norm_out")
   out = norm(out).to(of: latentTokens)
   let output = Dense(count: 3 * 16 * 16, name: "decoder_proj_out")
   out = output(out).reshaped(
-    [1, numPatches, 3 * 16 * 16], offset: [0, 0, 0],
+    [batchSize, numPatches, 3 * 16 * 16], offset: [0, 0, 0],
     strides: [sequenceLength * 3 * 16 * 16, 3 * 16 * 16, 1]
   ).contiguous()
-  out = out.reshaped([1, latentHeight, latentWidth, 3, 16, 16])
+  out = out.reshaped([batchSize, latentHeight, latentWidth, 3, 16, 16])
     .permuted(0, 1, 4, 2, 5, 3).contiguous().reshaped(
-      .NHWC(1, latentHeight * 16, latentWidth * 16, 3))
+      .NHWC(batchSize, latentHeight * 16, latentWidth * 16, 3))
   return Model([latentTokens, rot, zeroToken], [out])
 }
