@@ -462,7 +462,7 @@ private func H3TransformerBlock(
       (normed1.reshaped(
         [1, span.range.count, hiddenSize], offset: [0, span.range.lowerBound, 0],
         strides: [sequenceLength * hiddenSize, hiddenSize, 1]
-      ).contiguous()
+      )
       .* scale + shift)
   }
   let attentionInput = Concat(axis: 1)(attentionInputs)
@@ -472,7 +472,7 @@ private func H3TransformerBlock(
       .* attentionOutput.reshaped(
         [1, span.range.count, hiddenSize], offset: [0, span.range.lowerBound, 0],
         strides: [sequenceLength * hiddenSize, hiddenSize, 1]
-      ).contiguous()
+      )
   }
   var out =
     x
@@ -491,7 +491,7 @@ private func H3TransformerBlock(
       (normed2.reshaped(
         [1, span.range.count, hiddenSize], offset: [0, span.range.lowerBound, 0],
         strides: [sequenceLength * hiddenSize, hiddenSize, 1]
-      ).contiguous()
+      )
       .* scale + shift)
   }
   let feedForwardInput = Concat(axis: 1)(feedForwardInputs)
@@ -501,7 +501,7 @@ private func H3TransformerBlock(
       .* rawFeedForwardOutput.reshaped(
         [1, span.range.count, hiddenSize], offset: [0, span.range.lowerBound, 0],
         strides: [sequenceLength * hiddenSize, hiddenSize, 1]
-      ).contiguous()
+      )
   }
   let feedForwardOutput = Concat(axis: 1)(gatedFeedForward)
   if let scaleFactor {
@@ -1384,7 +1384,7 @@ private func LoRAH3TransformerBlock(
       (normed1.reshaped(
         [1, span.range.count, hiddenSize], offset: [0, span.range.lowerBound, 0],
         strides: [sequenceLength * hiddenSize, hiddenSize, 1]
-      ).contiguous()
+      )
       .* scale + shift)
   }
   let attentionInput = Concat(axis: 1)(attentionInputs)
@@ -1394,7 +1394,7 @@ private func LoRAH3TransformerBlock(
       .* attentionOutput.reshaped(
         [1, span.range.count, hiddenSize], offset: [0, span.range.lowerBound, 0],
         strides: [sequenceLength * hiddenSize, hiddenSize, 1]
-      ).contiguous()
+      )
   }
   var out =
     x
@@ -1414,7 +1414,7 @@ private func LoRAH3TransformerBlock(
       (normed2.reshaped(
         [1, span.range.count, hiddenSize], offset: [0, span.range.lowerBound, 0],
         strides: [sequenceLength * hiddenSize, hiddenSize, 1]
-      ).contiguous()
+      )
       .* scale + shift)
   }
   let feedForwardInput = Concat(axis: 1)(feedForwardInputs)
@@ -1424,7 +1424,7 @@ private func LoRAH3TransformerBlock(
       .* rawFeedForwardOutput.reshaped(
         [1, span.range.count, hiddenSize], offset: [0, span.range.lowerBound, 0],
         strides: [sequenceLength * hiddenSize, hiddenSize, 1]
-      ).contiguous()
+      )
   }
   let feedForwardOutput = Concat(axis: 1)(gatedFeedForward)
   if let scaleFactor {
