@@ -81,7 +81,9 @@ swift_test(
     deps = [
         ":SwiftDiffusion",
         "//Libraries/BinaryResources",
+        "//Libraries/SwiftLLM",
         "//Libraries/Tokenizer",
+        "//Libraries/WeightsCache",
         "@s4nnc//nnc",
     ],
 )
