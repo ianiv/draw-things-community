@@ -5,6 +5,10 @@ import Foundation
 import NNC
 import WeightsCache
 
+#if canImport(Metal)
+  import Metal
+#endif
+
 public enum UseFlashAttention {
   case none
   case sdpa
@@ -587,6 +591,22 @@ public func UNetExtractConditions<FloatType: TensorNumeric & BinaryFloatingPoint
   }
 }
 
+/// Whether any of a model's weights is read from its file only while an operation uses it (the store
+/// codec `.externalOnDemand`). ccv's Metal backend holds the file range of such a weight in place of
+/// a buffer (`MTLFileBackedBuffer` in ccv_nnc_mps.m).
+func containsWeightsReadOnDemand(_ weights: [(key: String, value: AnyTensor)]) -> Bool {
+  #if canImport(Metal)
+    return weights.contains {
+      guard case .GPU = $0.value.kind, let data = $0.value.cTensor.pointee.data.ptr else {
+        return false
+      }
+      return !(Unmanaged<AnyObject>.fromOpaque(data).takeUnretainedValue() is MTLBuffer)
+    }
+  #else
+    return false
+  #endif
+}
+
 enum ModelBuilderOrModel {
   case modelBuilder(ModelBuilder<Bool>)
   case model(Model)
@@ -670,6 +690,7 @@ public struct UNetFromNNC<FloatType: TensorNumeric & BinaryFloatingPoint>: UNetP
   var xTileWeightsAndIndexes: [[(weight: Float, index: Int, offset: Int)]]? = nil
   let isCancelled = ManagedAtomic<Bool>(false)
   public private(set) var version: ModelVersion = .v1
+  private var readsWeightsOnDemand = false
   public init() {}
   public var isLoaded: Bool { unet != nil }
   public private(set) var didRunLoRASeparately: Bool = false
@@ -2533,6 +2554,10 @@ extension UNetFromNNC {
     if mergesLoRA {
       _ = weightsCache.remove(at: weightsCacheKey)
     }
+    // Cached weights keep the way they were read, whatever is asked for now.
+    readsWeightsOnDemand =
+      weightsCache[weightsCacheKey].map { containsWeightsReadOnDemand($0.weights) }
+      ?? (externalOnDemand || externalOnDemandPartially)
     let loadedFromWeightsCache =
       !mergesLoRA && weightsCache.detach(weightsCacheKey, to: unet.unwrapped.parameters)
     let handedOverLoRA = Set(
@@ -4217,6 +4242,14 @@ extension UNetFromNNC {
           text[0..<1, 0..<text.shape[1], 0..<text.shape[2]].copied(),
           rotary[0..<1, 0..<rotary.shape[1], 0..<1, 0..<128].copied(),
         ] + restInputs[2...]
+      // Between the attention and matrix products, a block's operations take microseconds at small
+      // sizes, and the default watermark has the GPU waiting for the CPU. With weights read on demand
+      // it stays low, since every operation in flight holds its own.
+      let queueWatermark = DynamicGraph.queueWatermark
+      if !readsWeightsOnDemand {
+        DynamicGraph.queueWatermark = max(queueWatermark, 16)
+      }
+      defer { DynamicGraph.queueWatermark = queueWatermark }
       // Sol attention as for H3 (above): the image's queries approximate from `solAttentionStart`
       // on, and the model is rebuilt with the approximation at that step.
       let eligibleForApproximation = usesSolAttention && step >= solAttentionStart

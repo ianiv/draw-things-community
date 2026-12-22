@@ -1,13 +1,57 @@
 import BinaryResources
 import Foundation
+import LLM
 import NNC
 import Tokenizer
+import WeightsCache
 import XCTest
 
 @testable import Diffusion
 
 final class MiniMaxH3Tests: XCTestCase {
   #if os(macOS)
+    /// Weights taken from the cache are recognized by how they were read, one streamed weight among
+    /// resident ones included.
+    func testCachedWeightsTellWhetherTheyAreReadOnDemand() throws {
+      guard DeviceKind.GPUs.count > 0 else { throw XCTSkip("Metal GPU required") }
+      let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+        UUID().uuidString)
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let path = directory.appendingPathComponent("model.ckpt").path
+      let graph = DynamicGraph()
+      func model() -> Model {
+        let x = Input()
+        let up = Dense(count: 1_024, noBias: true, name: "up")(x)
+        return Model([x], [Dense(count: 1_024, noBias: true, name: "down")(up)])
+      }
+      graph.withNoGrad {
+        let input = graph.variable(.GPU(0), .NC(1, 1_024), of: Float.self)
+        input.full(1)
+        let saved = model()
+        saved.compile(inputs: input)
+        _ = saved(inputs: input)[0].as(of: Float.self).toCPU()
+        graph.openStore(path) { $0.write("model", model: saved) }
+        TensorData.makeExternalData(for: path, graph: graph)
+        for (streamed, expected) in [([], false), (["up"], true), (["up", "down"], true)] {
+          let loaded = model()
+          loaded.compile(inputs: input)
+          graph.openStore(
+            path, flags: .readOnly, externalStore: TensorData.externalStore(filePath: path)
+          ) {
+            $0.read("model", model: loaded, codec: [.jit, .externalData]) { name, _, _, _ in
+              streamed.contains(where: name.contains)
+                ? .continue(name, codec: [.jit, .externalOnDemand]) : .continue(name)
+            }
+          }
+          let cache = WeightsCache(maxTotalCacheSize: 1 << 30, memorySubsystem: .UMA)
+          cache.attach(path, from: loaded.parameters)
+          XCTAssertEqual(
+            cache[path].map { containsWeightsReadOnDemand($0.weights) }, expected, "\(streamed)")
+        }
+      }
+    }
+
     func testSolAttentionDenseLayersAndProtectedTokens() throws {
       guard DeviceKind.GPUs.count > 0 else { throw XCTSkip("Metal GPU required") }
       let savedFlags = DynamicGraph.flags
